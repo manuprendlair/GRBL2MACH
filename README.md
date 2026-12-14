@@ -49,6 +49,24 @@ Wire a hardwired e-stop and start without a tool: see [Safety](#safety) and
 [Failures during a job](#failures-during-a-job-what-to-expect). To remove the program: *Settings* >
 *Apps* in Windows; your profile and settings stay in its folder.
 
+### Moving to another PC
+
+All grblHAL settings (`$$`), work offsets (G54..G59.3) and the bridge's own settings (`$450`-`$452`)
+are kept in `EEPROM.DAT`, next to the program; the machine profile is `MACH3.xml`, next to it as well.
+The bridge reads `EEPROM.DAT` from the folder it is started in: the installer's shortcuts start it
+in its own folder; started from elsewhere, it creates a blank `EEPROM.DAT` there.
+An update keeps both. To set up another PC the same way, install the program there, then copy these
+two files from the first PC's program folder into the new one, bridge closed. gSender keeps its own
+settings (probe distances, retraction, jog speeds...): export them from gSender's settings page and
+import them on the other PC.
+
+On the very first launch (no `EEPROM.DAT` yet), the bridge sets homing on with *Homing on startup
+required* (`$22` bit 2), puts the machine origin where homing ends, off the switches (`$22`
+bit 3, as Mach3), and keeps the homed state after a reset during motion (`$676` bit 0 cleared,
+shown as `$22` bit 7). It also turns hard limits on (`$21=1`) and clips jogs to the travel
+(`$40=1`), so that a sender's continuous jog runs to the end of the travel: see [Homing, soft and hard limits](#homing-soft-and-hard-limits). Later
+launches leave these bits as the user set them.
+
 ### Status window
 
 Started from its icon or by a double-click, the bridge shows a small window instead of a console:
@@ -339,8 +357,8 @@ Tested with gSender 1.6.4 on the reference machine.
 4. Settings changed in gSender's *Config* page are applied by grblHAL and written back to
    `MACH3.xml` (for those the profile describes). **Do not pick a machine model, *Defaults* or
    *Flash* at the bottom of that page**: they would load another machine's steps/mm and speeds.
-5. Homing (house button), jogging (short click = one step, held = continuous), probing (console:
-   `G91 G38.2 Z-10 F50`, then `G90`) and programs work as on any grblHAL board.
+5. Homing (house button), jogging (short click = one step, held = continuous), probing (see
+   [Probing and tool length](#probing-and-tool-length)) and programs work as on any grblHAL board.
 
 Notes from the first sessions:
 - gSender does not disable its *Disconnect* button during a job, and does not protect closing its
@@ -354,6 +372,120 @@ Notes from the first sessions:
   cross that speed range much more often. On the reference machine, X lost steps at low speed;
   the remedies are on the machine side: driver decay mode (mixed), motor current, and a steeper
   acceleration ramp, which crosses the resonance range faster.
+
+### Auxiliary outputs (M62-M65)
+
+`M64 P<n>` switches an output on at once, `M65 P<n>` off; `M62`/`M63` do the same with the next
+move. As in grblHAL, `P0` to `P3` are OUT1 to OUT4. An output used by the spindle or coolant
+(`--rnr-out`, or the profile) is not switched: the bridge logs `M64 P.. ignored`. Example: a VFD
+fault reset on OUT2, as a gSender macro: `M64 P1`, `G4 P0.5`, `M65 P1`.
+
+On the reference board the output terminals are printed **4 2 3 1**, but the board drives them in
+the order **4 3 2 1**: the terminals printed OUT2 and OUT3 are swapped. Check an output with
+`M64`/`M65` before wiring anything to it.
+
+### Probing and tool length
+
+Validated on the reference machine with gSender 1.6.4: a 3D probe (open collector, active low) and
+an NC toolsetter (active high), on two inputs of the board.
+
+**Two probes on one board.** The board watches a single probe input. The bridge declares the probe
+selected for each probing move just before it starts, so the two probes are wired to two inputs.
+
+- The main probe (P0, for example a 3D probe) is the profile's *Probe* input, with its polarity
+  (*Probe* active low in Mach3's *Ports & Pins*).
+- The toolsetter (P1) is set with `$450` (input IN1..IN12, 0 = none) and `$451` (1 = the input reads
+  low when the tool touches). They are kept in `EEPROM.DAT`: the Mach3 profile has no such field.
+- Leave gSender's *Invert probe inputs* (`$6`) off: the bridge applies each probe's polarity itself.
+- `$65=10`: probing moves are soft limited (2) and the toolsetter is selected by itself (8, see
+  below).
+- `$452=1` (*Probe protection*): see the protections below.
+
+`G38.x P1` probes with the toolsetter, `P0` or no `P` with the main probe. gSender sends no `P`
+word: with `$65` bit 3, grblHAL selects the toolsetter by itself when a Z probing move starts within
+5 mm (XY) of the G59.3 position, the machine being homed. The bridge's log says which probe each
+probing move uses (`probing with the toolsetter on IN2`, `probing with the main probe on IN4`).
+
+**Store the toolsetter position (once).** Home, jog the spindle to the centre of the toolsetter,
+then enter `G10 L20 P9 X0 Y0`. A gSender macro holding that line saves typing it. The position is
+kept in `EEPROM.DAT` and read back with `$#` (line `[G59.3:...]`). It is in machine coordinates:
+store it again if the toolsetter moves, or if `$22` bit 3 changes (the machine origin then moves by
+`$27`). At the same spot, set gSender's *Config* > *Tool Changing* > *Fixed sensor location*
+(machine X/Y; Z = 0 is the top of the travel), so that gSender probes where the bridge expects the
+toolsetter.
+
+**gSender's Z probe (work zero).** In gSender's *Probe* settings:
+- *Puck thickness*: what the probe touches. 0 when the 3D probe touches the part itself; the plate
+  thickness when it touches a plate laid on the part.
+- *Retraction*: 2 to 3 mm. The slow probe descends that distance plus 1 mm, and a long retraction
+  near the top of Z ends on ALARM:2.
+- *Z probe distance*: the longest descent before grblHAL gives up (alarm *probe fail*, no harm).
+  30 mm is a safe value; the target must stay within the travel or grblHAL refuses the probe with
+  ALARM:2 before moving.
+- *Connection test*: keep it on. At rest, the probe LED shows either probe touched.
+
+The work zero (G54) is set by gSender at the contact point (`G10 L20 P0 Z...`). A probing done in
+the air, high up, puts it there: a later `G0 Z0` then aims at that point.
+
+**Tool length with gSender's *Fixed Tool Sensor*.** Every tool, the 3D probe included, is measured
+on the toolsetter; only the difference of length between two tools matters:
+
+1. With the 3D probe in the spindle, probe the part: that sets the work zero.
+2. In *Config* > *Tool Changing*, choose the *Fixed Tool Sensor* strategy and set *First tool
+   behaviour* to *Prompt for first tool*.
+3. Run the program. At its first `M6`, pick the full wizard: gSender measures the 3D probe on the
+   toolsetter (the reference), lets you put the cutter in, measures it and moves the work zero by
+   the difference (no tool length offset: `TLO` stays 0).
+4. Each later `M6` measures the new tool the same way.
+
+Measure the 3D probe before taking it out of the spindle: without that reference, the difference of
+length is unknown. When the 3D probe presses on the toolsetter both probes may trigger: the
+toolsetter must trigger first, or the probing ends on ALARM:13. Check it once with the 3D probe
+over the toolsetter: `G38.2 Z-10 F60 P1` must end on a contact. On the reference machine the 3D
+probe is stiffer than the toolsetter, and the contact repeats within 2 steps (0.003 mm).
+
+gSender's wizard raises Z to a fixed machine height before each move (`G53 G0 Z-5` in 1.6.4; it is
+not a setting): the longest tool and the 3D probe must clear the clamps and the toolsetter there.
+
+gSender runs its wizard only for an `M6` in a program it sends. An `M6` typed in the console goes to
+grblHAL, which stops in the *Tool* state (purple banner) and reads no other command, jogs included:
+type `~` (cycle start) in the console to go on.
+
+**Protections.**
+- During a probing move, the probe that is not selected touching stops the machine at once with
+  ALARM:13 (always on).
+- With `$452=1`, either probe touching during any other move (G0, G1, jog, homing) stops the
+  machine with ALARM:13: a 3D probe left in the spindle cannot be driven into the part.
+- `G38.x P1` with `$450=0`: ALARM:13.
+- After ALARM:13 the bridge has already reset grblHAL: type `$X` to unlock (gSender's unlock button
+  did not always send it). The machine stays homed (`$676` bit 0 cleared).
+
+Neither protection detects a probe that is unplugged or unpowered when its output then reads "not
+touched" (open collector outputs do): check the probe LED by hand before probing.
+
+### Homing, soft and hard limits
+
+Soft limits (`$20`, travel `$130`-`$133`) only apply to axes that are homed. grblHAL forgets the homed
+state after a reset during motion (an alarm, a Stop) unless `$676` bit 0 is cleared; the bridge
+takes the position back from the board's counters after every stop, so keeping it is safe as long as
+no steps were lost at the motors (a crash into an end stop: home again). If `$22` bit 2
+(*Homing on startup required*) is not set, `$X` unlocks a machine that is not homed, and moves are
+no longer checked against the travel: gSender's probe retraction can then drive Z into its end stop.
+A new installation sets both (see [Moving to another PC](#moving-to-another-pc)); on an older one,
+enter `$22` with bit 2 (+4) first, then `$676` with bit 0 cleared (`$22` resets that bit).
+
+Hard limits (`$21=1`): a home or limit switch that starts being pressed outside a homing cycle
+resets grblHAL with ALARM:1, which stops the board at once. The switches are read from the board's
+status reports, a few milliseconds late. After the alarm, `$X` then move away from the switch.
+With hard limits on, grblHAL keeps the soft limits the homing pull-off (`$27`) away from the
+switches. Without `$22` bit 3 (*Set machine origin to 0*), machine 0 is where the switch triggers and
+`G53 G0 Z0` is refused (ALARM:2); with it, machine 0 is where homing ends, off the switch, as in
+Mach3. Positions stored in machine coordinates (G59.3, G28, G30) move by `$27` when this bit changes:
+store them again. gSender's continuous jog aims exactly at the end of the travel and grblHAL refuses the
+whole jog (`error:15`) when the rounded position puts the target 0.001 mm too far: set `$40=1`
+(*Limit jog commands*) so that grblHAL shortens such jogs instead. A new installation sets `$22` bit 3,
+`$21=1` and `$40=1`. A probe cycle very close to the top of Z can end on ALARM:2: its last
+retraction would go above the top of the travel. Probe from lower down.
 
 ## Machine profile (Mach3 XML)
 
@@ -620,6 +752,9 @@ and `$31` when its Spindle/Laser switch is used: set them to the same values in 
 - The TCP port listens on `127.0.0.1` only by default: GRBL has no authentication, so anyone
   reaching the port can move the machine. `-l <address>` opens it to the network and prints a
   warning. Never allow it on "Public" networks in your firewall.
+- Set `$22` bit 2, `$676` bit 0 cleared and `$21=1` (see
+  [Homing, soft and hard limits](#homing-soft-and-hard-limits)): without them a probing or a jog
+  after an alarm can run into the end stops.
 - First tests with drivers powered off, then without a tool, with small moves in the middle of the
   travel.
 

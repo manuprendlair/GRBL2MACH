@@ -21,6 +21,7 @@
 #define SLICE_OUT_SPINDLE_CCW 0x02  // spindle turning counter-clockwise (M4)
 #define SLICE_OUT_FLOOD       0x04  // flood coolant (M8)
 #define SLICE_OUT_MIST        0x08  // mist coolant (M7)
+#define SLICE_OUT_AUX0        0x10  // auxiliary output P0 (M62-M65); P1..P3 are the next bits, P<n> = controller output OUT<n+1>
 #define SLICE_PWM_PERIOD      1000  // spindle_pwm unit: duty cycle in 1/1000 (0 = off, 1000 = max speed)
 
 typedef struct {
@@ -49,8 +50,21 @@ typedef struct {
 // Machine inputs as the sink reads them, polarity applied: bit a (X, Y, Z, A) set = triggered
 typedef struct {
     uint8_t home, limit_pos, limit_neg;
-    bool probe;
+    bool probe;                 // the selected probe (select_probe)
+    bool main_probe, toolsetter;    // each probe input, whatever the selection
 } sink_inputs_t;
+
+// Probe ids, as grblHAL numbers them (G38.x P<id>)
+#define SINK_PROBE_MAIN       0
+#define SINK_PROBE_TOOLSETTER 1
+
+// Probe protection events (take_probe_alert)
+typedef enum {
+    Probe_Alert_None = 0,
+    Probe_Alert_OtherProbe,     // the probe not selected touched during a probing move
+    Probe_Alert_Touched,        // a probe touched during a move that is not a probing move
+    Probe_Alert_NoToolsetter    // probing with the toolsetter selected, but no toolsetter input set
+} probe_alert_t;
 
 typedef enum {
     Sink_Ok = 0,    // slice accepted
@@ -116,6 +130,18 @@ struct slice_sink {
     // Asked by the user: drops the link to the machine and opens it again, as after a loss (also
     // clears a fault). Refused (false) while motion is queued or running. Optional. Thread-safe.
     bool (*reconnect)(slice_sink_t *sink);
+    // Toolsetter input of the machine (pin 0 = none). False if refused (the main probe input).
+    // Optional. Thread-safe.
+    bool (*set_toolsetter)(slice_sink_t *sink, uint8_t pin, bool active_low);
+    // Probe used by the next probing moves: SINK_PROBE_MAIN or SINK_PROBE_TOOLSETTER. Optional.
+    // Thread-safe.
+    void (*select_probe)(slice_sink_t *sink, uint8_t probe_id);
+    // Protection: a probe that touches during a move that is not a probing move stops the machine.
+    // Optional. Thread-safe.
+    void (*set_probe_guard)(slice_sink_t *sink, bool on);
+    // The sink stopped the machine for a probe protection event: returns it once (probe_alert_t).
+    // Optional. Thread-safe.
+    int (*take_probe_alert)(slice_sink_t *sink);
     void *ctx;
 };
 

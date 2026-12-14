@@ -36,6 +36,8 @@
     GRBL2MACH_FAKE_SLICE_US=<us>         time the controller really takes to run a slice (the real
                                          board: about 5020 us for 5 ms)
     GRBL2MACH_FAKE_PROBE_Z=<z>           probe triggered at live Z <= <z> steps
+    GRBL2MACH_FAKE_PROBE_PIN=<n>         that probe is wired on IN<n> (default: the input the configuration declares)
+    GRBL2MACH_FAKE_TOOLSETTER=<n>,<z>    a second probe (toolsetter) on IN<n>, active high, triggered at live Z <= <z>
   The e-stop input is IN1, active high. As the real board, the fake one stops by itself on it only
   when the configuration frame declares it (byte 13, high nibble = 1); otherwise it only reports it.
 
@@ -82,6 +84,9 @@ typedef struct {
     bool home_low[RNR_AXES], probe_low;
     bool has_home[RNR_AXES], has_probe;
     int32_t home_pos[RNR_AXES], probe_z;
+    uint8_t main_pin, tool_pin;     // physical probes: main probe input (0 = the declared one), toolsetter input
+    bool has_tool;
+    int32_t tool_z;
     int32_t home_hyst;              // a triggered switch releases only that far below its trigger point
     uint32_t slice_us_forced;       // GRBL2MACH_FAKE_SLICE_US: real time to run a slice (0 = Configure's)
     bool home_on[RNR_AXES];
@@ -126,9 +131,32 @@ static bool home_switch (fake_t *f, int a)
     return f->home_on[a];
 }
 
+static uint8_t main_probe_pin (fake_t *f)
+{
+    return f->main_pin ? f->main_pin : f->probe_pin;
+}
+
+// The probe wired on input pin touches: *z = where it triggers
+static bool probe_touch (fake_t *f, uint8_t pin, int32_t *z)
+{
+    if(f->has_tool && pin == f->tool_pin && f->live[2] <= f->tool_z) {
+        *z = f->tool_z;
+        return true;
+    }
+    if(f->has_probe && pin == main_probe_pin(f) && !(f->has_tool && pin == f->tool_pin) && f->live[2] <= f->probe_z) {
+        *z = f->probe_z;
+        return true;
+    }
+
+    return false;
+}
+
+// The probe the configuration declares touches
 static bool probe_switch (fake_t *f)
 {
-    return f->has_probe && f->live[2] <= f->probe_z;
+    int32_t z;
+
+    return f->probe_pin && probe_touch(f, f->probe_pin, &z);
 }
 
 // Raw inputs IN1..IN12 as the board reports them: at rest IN3 and IN4 high (active low switches)
@@ -139,8 +167,14 @@ static uint16_t raw_inputs (fake_t *f)
     for(int a = 0; a < RNR_AXES; a++)
         if(f->home_pin[a] && home_switch(f, a))
             in = (uint16_t)(f->home_low[a] ? in & ~(1u << (f->home_pin[a] - 1)) : in | (1u << (f->home_pin[a] - 1)));
-    if(f->probe_pin && probe_switch(f))
-        in = (uint16_t)(f->probe_low ? in & ~(1u << (f->probe_pin - 1)) : in | (1u << (f->probe_pin - 1)));
+    int32_t z;
+    uint8_t mp = main_probe_pin(f);
+    if(mp && probe_touch(f, mp, &z)) {
+        bool low = mp == f->probe_pin && f->probe_low;
+        in = (uint16_t)(low ? in & ~(1u << (mp - 1)) : in | (1u << (mp - 1)));
+    }
+    if(f->has_tool && probe_touch(f, f->tool_pin, &z))
+        in = (uint16_t)(in | (1u << (f->tool_pin - 1)));
 
     return in;
 }
@@ -178,7 +212,9 @@ static void run_until (fake_t *f, uint64_t now)
                         f->live[ha] = f->home_pos[ha];
                         f->homes++;
                     } else {
-                        f->live[2] = f->probe_z;
+                        int32_t z = f->probe_z;
+                        probe_touch(f, f->probe_pin, &z);
+                        f->live[2] = z;
                         memcpy(f->latched, f->live, sizeof(f->latched));
                         f->probes++;
                     }
@@ -556,6 +592,15 @@ rnr_transport_t *rnr_fake_open (const char *log_path)
     if(pz) {
         f->probe_z = (int32_t)atol(pz);
         f->has_probe = true;
+    }
+    const char *pp = getenv("GRBL2MACH_FAKE_PROBE_PIN"), *ts = getenv("GRBL2MACH_FAKE_TOOLSETTER");
+    if(pp)
+        f->main_pin = (uint8_t)atoi(pp);
+    long tp, tz;
+    if(ts && sscanf(ts, "%ld,%ld", &tp, &tz) == 2 && tp >= 1 && tp <= 12) {
+        f->tool_pin = (uint8_t)tp;
+        f->tool_z = (int32_t)tz;
+        f->has_tool = true;
     }
     fprintf(f->log, "# GRBL2MACH fake RNR controller log (time in ms)\n");
 

@@ -496,6 +496,78 @@ static void check_estop (void)
     was_active = active;
 }
 
+// Hard limits ($21): the core arms them outside homing cycles (hal.limits.enable). A home or
+// limit switch that starts being pressed is passed to the core's limit handler, as a pin change
+// interrupt would on a grbl board: it resets (the machine is stopped at once) and raises ALARM:1.
+// The switches are read from the controller's status reports. Simulator thread.
+static atomic_bool hard_limits_armed = false;
+
+void slicer_arm_hard_limits (bool on)
+{
+    atomic_store(&hard_limits_armed, on);
+}
+
+static void check_limits (void)
+{
+    static axes_signals_t was = {0};
+    sink_inputs_t in;
+
+    if(!slicer_get_inputs(&in))
+        return;
+
+    axes_signals_t now = { .mask = in.home | in.limit_pos | in.limit_neg };
+    axes_signals_t pressed = { .mask = now.mask & ~was.mask };
+    was = now;
+
+    if(pressed.mask && atomic_load(&hard_limits_armed) && hal.limits.interrupt_callback) {
+        fprintf(stderr, "[slicer] limit switch pressed (axes 0x%02X): signalled to the core, hard limit (ALARM:1)\n", pressed.mask);
+        bool locked = irq_lock_isr_enter();
+        hal.limits.interrupt_callback(hal.limits.get_state());
+        irq_lock_isr_leave(locked);
+    }
+}
+
+// The sink stopped the machine for a probe protection event: reset the core as a hard limit
+// does, with ALARM:13 (probe protection). Simulator thread, as an interrupt handler.
+static void check_probe_alert (void)
+{
+    slice_sink_t *s = sink;
+    int alert = s && s->take_probe_alert ? s->take_probe_alert(s) : Probe_Alert_None;
+
+    if(alert != Probe_Alert_None) {
+        fprintf(stderr, "[slicer] probe protection: %s, core reset with ALARM:13\n",
+                 alert == Probe_Alert_OtherProbe ? "the probe not selected touched" :
+                 alert == Probe_Alert_Touched ? "a probe touched during a move" : "the toolsetter has no input ($450)");
+        bool locked = irq_lock_isr_enter();
+        mc_reset();
+        system_set_exec_alarm(Alarm_ProbeProtect);
+        irq_lock_isr_leave(locked);
+    }
+}
+
+bool slicer_set_toolsetter (uint8_t pin, bool active_low)
+{
+    slice_sink_t *s = sink;
+
+    return !s || !s->set_toolsetter || s->set_toolsetter(s, pin, active_low);
+}
+
+void slicer_select_probe (uint8_t probe_id)
+{
+    slice_sink_t *s = sink;
+
+    if(s && s->select_probe)
+        s->select_probe(s, probe_id);
+}
+
+void slicer_set_probe_guard (bool on)
+{
+    slice_sink_t *s = sink;
+
+    if(s && s->set_probe_guard)
+        s->set_probe_guard(s, on);
+}
+
 void slicer_init (slice_sink_t *s)
 {
     sink = s;
@@ -831,6 +903,8 @@ void slicer_poll (void)
         if(atomic_load(&core_ready)) {
             check_estop();
             check_link();
+            check_probe_alert();
+            check_limits();
         }
         advance();
     }
@@ -880,4 +954,12 @@ void slicer_set_spindle_pwm (uint16_t pwm)
 void slicer_set_coolant (bool flood, bool mist)
 {
     update_outputs(SLICE_OUT_FLOOD | SLICE_OUT_MIST, (flood ? SLICE_OUT_FLOOD : 0) | (mist ? SLICE_OUT_MIST : 0), false, 0);
+}
+
+void slicer_set_aux (uint8_t port, bool on)
+{
+    if(port < 4) {
+        uint8_t bit = (uint8_t)(SLICE_OUT_AUX0 << port);
+        update_outputs(bit, on ? bit : 0, false, 0);
+    }
 }

@@ -20,7 +20,7 @@ marked *driven* were also checked by driving the reference board with GRBL2MACH,
 |---|---|
 | USB IDs | VID `0xA720`, PID `0xF803` |
 | USB strings | manufacturer "RobotAndRobot.com", product "RNR ECO MOTION 2.0", bcdDevice `0x0300` |
-| Board (reference) | red board marked "USB MACH3 3-AXIS": three TB6560 stepper drivers (X, Y, Z) on board, step/direction terminal for a fourth axis (A), inputs IN1-IN4, outputs OUT1-OUT4, terminal AVI / GND / 10V (presumably the 0-10 V spindle speed for a VFD, driven by the PWM frame: not tested), motor supply terminal "GND 24V" |
+| Board (reference) | red board marked "USB MACH3 3-AXIS": three TB6560 stepper drivers (X, Y, Z) on board, step/direction terminal for a fourth axis (A), inputs IN1-IN4, outputs OUT1-OUT4 (terminals printed 4 2 3 1 but driven in the order 4 3 2 1: the labels OUT2 and OUT3 are swapped; `SetOutputs` bit 1 = the terminal printed OUT3), terminal AVI / GND / 10V (presumably the 0-10 V spindle speed for a VFD, driven by the PWM frame: not tested), motor supply terminal "GND 24V" |
 | Mach3 plugin | `RnRMotion.dll`, 275 968 bytes, file version 3.5.0.0, "BS Control Mach3 Plugins" (company "BS", product "BSMotion", original name `BSMotionMini`, © 2010-2016); configuration dialog "Bitsensor Motion Controller Configuration", version 3.50 |
 | Plugin SHA-256 | `7551e4221db28706fb48955c15cfbca83a2eac298ed43e586859eb1f07726f07` |
 

@@ -54,6 +54,7 @@
 #include "rnr/rnr_os.h"
 
 #include "grbl/hal.h"
+#include "grbl/nvs_buffer.h"
 #include "grbl/planner.h"
 #include "grbl/stepper.h"
 #include "grbl/state_machine.h"
@@ -66,6 +67,7 @@
 // NOTE: probe_invert, ticks and delay are shared between the grbl thread and the
 // simulator thread's ISRs; they need volatile/_Atomic so stores are visible across threads.
 static spindle_id_t spindle_id;
+static bool probe_cycle = false;    // GRBL2MACH: between probe configure(.., true) and configure(.., false)
 static volatile bool probe_invert;
 static _Atomic uint32_t ticks = 0;
 static volatile delay_t delay = { .ms = 1, .callback = NULL }; // NOTE: initial ms set to 1 for "resetting" systick timer on startup
@@ -283,6 +285,9 @@ static limit_signals_t limitsGetHomeState()
 
 static void limitsEnable (bool on, axes_signals_t homing_cycle)
 {
+    // GRBL2MACH: hard limits from the machine's switches, outside homing cycles
+    slicer_arm_hard_limits(on && homing_cycle.mask == 0);
+
     gpio[LIMITS_PORT0].irq_mask.mask = on ? AXES_BITMASK : 0;
     gpio[LIMITS_PORT0].irq_state.mask = 0;
 
@@ -317,6 +322,7 @@ static void probeConfigureInvertMask (bool is_probe_away, bool probing)
 {
     // GRBL2MACH: probing towards the probe: the machine stops by itself on contact. At the end of
     // the cycle, take its position and the position where it touched.
+    probe_cycle = probing;
     if(probing)
         slicer_set_phase(is_probe_away ? Slice_Program : Slice_Probe, 0);
     else
@@ -326,6 +332,130 @@ static void probeConfigureInvertMask (bool is_probe_away, bool probing)
 
   if (is_probe_away)
       probe_invert ^= is_probe_away;
+}
+
+// GRBL2MACH: two probes. The main probe (P0) is the Mach3 profile's Probe input; the toolsetter
+// (P1) is set with $450 (input) and $451 (active low). G38.x P<n> or the toolsetter auto-select
+// ($65 bit 3, probing at the G59.3 position) choose the probe; the sink declares it to the
+// controller before the probing move.
+static probe_id_t probe_selected = Probe_Default;
+
+
+static bool probeSelect (probe_id_t probe_id)
+{
+    if(probe_id > Probe_Toolsetter)
+        return false;
+
+    probe_selected = probe_id;
+    slicer_select_probe(probe_id == Probe_Toolsetter ? SINK_PROBE_TOOLSETTER : SINK_PROBE_MAIN);
+
+    return true;
+}
+
+static bool probeIsTriggered (probe_id_t probe_id)
+{
+    sink_inputs_t in;
+
+    return slicer_get_inputs(&in) && (probe_id == Probe_Toolsetter ? in.toolsetter : in.main_probe);
+}
+
+// Toolsetter settings, kept in EEPROM.DAT: the Mach3 profile has no such input
+typedef struct {
+    uint8_t input;      // IN1..IN12, 0 = none
+    bool active_low;
+    bool guard;         // probe protection during moves that are not probing moves ($452)
+} toolsetter_settings_t;
+
+static toolsetter_settings_t toolsetter;
+static nvs_address_t toolsetter_nvs;
+
+static void toolsetter_apply (void)
+{
+    slicer_set_toolsetter(toolsetter.input, toolsetter.active_low);
+    slicer_set_probe_guard(toolsetter.guard);
+}
+
+static status_code_t set_toolsetter_input (setting_id_t id, uint_fast16_t value)
+{
+    if(value > 12)
+        return Status_SettingValueOutOfRange;
+    if(!slicer_set_toolsetter((uint8_t)value, toolsetter.active_low))
+        return Status_SettingValueOutOfRange;   // the main probe input
+
+    toolsetter.input = (uint8_t)value;
+
+    return Status_OK;
+}
+
+static uint32_t get_toolsetter_input (setting_id_t id)
+{
+    return toolsetter.input;
+}
+
+static status_code_t set_toolsetter_low (setting_id_t id, uint_fast16_t value)
+{
+    toolsetter.active_low = value != 0;
+    toolsetter_apply();
+
+    return Status_OK;
+}
+
+static uint32_t get_toolsetter_low (setting_id_t id)
+{
+    return toolsetter.active_low;
+}
+
+static status_code_t set_probe_guard (setting_id_t id, uint_fast16_t value)
+{
+    toolsetter.guard = value != 0;
+    slicer_set_probe_guard(toolsetter.guard);
+
+    return Status_OK;
+}
+
+static uint32_t get_probe_guard (setting_id_t id)
+{
+    return toolsetter.guard;
+}
+
+PROGMEM static const setting_detail_t toolsetter_settings[] = {
+    { Setting_UserDefined_0, Group_Probing, "Toolsetter input", NULL, Format_Int8, "#0", "0", "12", Setting_NonCoreFn, set_toolsetter_input, get_toolsetter_input, NULL },
+    { Setting_UserDefined_1, Group_Probing, "Toolsetter input active low", NULL, Format_Bool, NULL, NULL, NULL, Setting_NonCoreFn, set_toolsetter_low, get_toolsetter_low, NULL },
+    { Setting_UserDefined_2, Group_Probing, "Probe protection", NULL, Format_Bool, NULL, NULL, NULL, Setting_NonCoreFn, set_probe_guard, get_probe_guard, NULL }
+};
+
+PROGMEM static const setting_descr_t toolsetter_descriptions[] = {
+    { Setting_UserDefined_0, "Controller input IN1..IN12 of the toolsetter, 0 = none (one probe only). "
+                             "Selected with G38.x P1, or automatically when probing at the G59.3 position with $65 bit 3 set." },
+    { Setting_UserDefined_1, "Set when the toolsetter input reads low when the tool touches it." },
+    { Setting_UserDefined_2, "Stops the machine with ALARM:13 when a probe starts touching during a move that is not a probing move (G0, G1, jog, homing). "
+                             "During a probing move, the probe not selected always stops it." }
+};
+
+static void toolsetter_save (void)
+{
+    hal.nvs.memcpy_to_nvs(toolsetter_nvs, (uint8_t *)&toolsetter, sizeof(toolsetter), true);
+}
+
+static void toolsetter_restore (void)
+{
+    toolsetter.input = 0;
+    toolsetter.active_low = false;
+    toolsetter.guard = false;
+    toolsetter_save();
+}
+
+static void toolsetter_load (void)
+{
+    if(hal.nvs.memcpy_from_nvs((uint8_t *)&toolsetter, toolsetter_nvs, sizeof(toolsetter), true) != NVS_TransferResult_OK ||
+        toolsetter.input > 12)
+        toolsetter_restore();
+    slicer_set_probe_guard(toolsetter.guard);
+    if(!slicer_set_toolsetter(toolsetter.input, toolsetter.active_low)) {
+        fprintf(stderr, "[driver] toolsetter on the main probe input IN%u: toolsetter disabled ($450=0)\n", toolsetter.input);
+        toolsetter.input = 0;
+        toolsetter_apply();
+    }
 }
 
 // Returns the probe connected and triggered pin states.
@@ -339,8 +469,12 @@ probe_state_t probeGetState (void)
     sink_inputs_t in;
     if(slicer_get_inputs(&in)) {
         state.connected = On;
-        state.triggered = in.probe;
+        // During a probing cycle, the selected probe only. At rest, either probe: the sender's probe
+        // LED (Pn:P) then shows a touch on the toolsetter too, as it would with both probes wired on
+        // one input (the selection only happens when a probing move starts).
+        state.triggered = probe_cycle ? in.probe : (in.main_probe || in.toolsetter);
     }
+    state.probe_id = probe_selected;
 
     state.triggered ^= probe_invert;
 
@@ -394,6 +528,53 @@ static void spindleSetStateVariable (spindle_ptrs_t *spindle, spindle_state_t st
 {
     mcu_gpio_set(&gpio[SPINDLE_PORT], state.value ^ settings.pwm_spindle.invert.mask, SPINDLE_MASK);
     slicer_set_spindle(state.on, state.ccw, (uint16_t)spindleGetPWM(spindle, rpm));   // GRBL2MACH
+}
+
+// GRBL2MACH: auxiliary digital outputs P0..P3 (M62-M65) = controller outputs OUT1..OUT4. The sink
+// ignores those the profile gives to the spindle or the coolant.
+#define N_AUX_OUT 4
+
+static io_ports_data_t aux_ports = { .out.n_ports = N_AUX_OUT };
+static xbar_t aux_pins[N_AUX_OUT];
+static const char *aux_names[N_AUX_OUT] = { "OUT1", "OUT2", "OUT3", "OUT4" };
+static bool aux_state[N_AUX_OUT];
+
+static void auxDigitalOut (uint8_t port, bool on)
+{
+    if(port < N_AUX_OUT) {
+        aux_state[port] = on;
+        slicer_set_aux(port, on);
+    }
+}
+
+static float auxGetValue (xbar_t *pin)
+{
+    return pin->id < N_AUX_OUT && aux_state[pin->id] ? 1.0f : 0.0f;
+}
+
+static xbar_t *auxGetPinInfo (io_port_direction_t dir, uint8_t port)
+{
+    if(dir != Port_Output || port >= N_AUX_OUT)
+        return NULL;
+
+    xbar_t *pin = &aux_pins[port];
+
+    memset(pin, 0, sizeof(xbar_t));
+    pin->id = port;
+    pin->function = (pin_function_t)(Output_Aux0 + port);
+    pin->group = PinGroup_AuxOutput;
+    pin->pin = port + 1;
+    pin->description = aux_names[port];
+    pin->cap.output = On;
+    pin->mode.output = On;
+    pin->get_value = auxGetValue;
+
+    return pin;
+}
+
+static void auxSetPinDescription (io_port_direction_t dir, uint8_t port, const char *s)
+{
+    // the controller outputs keep their names
 }
 
 // Returns spindle state in a spindle_state_t variable
@@ -643,6 +824,23 @@ bool driver_init ()
 
     hal.probe.get_state = probeGetState;
     hal.probe.configure = probeConfigureInvertMask;
+    // GRBL2MACH: main probe and toolsetter
+    if(slicer_enabled()) {
+        static setting_details_t toolsetter_details = {
+            .settings = toolsetter_settings,
+            .n_settings = sizeof(toolsetter_settings) / sizeof(setting_detail_t),
+            .descriptions = toolsetter_descriptions,
+            .n_descriptions = sizeof(toolsetter_descriptions) / sizeof(setting_descr_t),
+            .save = toolsetter_save,
+            .load = toolsetter_load,
+            .restore = toolsetter_restore
+        };
+        hal.probe.select = probeSelect;
+        hal.probe.is_triggered = probeIsTriggered;
+        hal.driver_cap.toolsetter = On;
+        if((toolsetter_nvs = nvs_alloc(sizeof(toolsetter_settings_t))))
+            settings_register(&toolsetter_details);
+    }
 
     static const spindle_ptrs_t spindle = {
         .type = SpindleType_PWM,
@@ -687,6 +885,15 @@ bool driver_init ()
     hal.driver_cap.limits_pull_up = On;
     hal.driver_cap.probe_pull_up = On;
 	
+    // GRBL2MACH: auxiliary outputs
+    static io_digital_t aux = {
+        .ports = &aux_ports,
+        .digital_out = auxDigitalOut,
+        .get_pin_info = auxGetPinInfo,
+        .set_pin_description = auxSetPinDescription
+    };
+    ioports_add_digital(&aux);
+
 	board_init();
 
     // no need to move version check before init - compiler will fail any signature mismatch for existing entries

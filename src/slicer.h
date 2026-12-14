@@ -42,5 +42,10 @@ void slicer_disarm (void);                        // last resort before the prog
 void slicer_set_spindle (bool on, bool ccw, uint16_t pwm); // pwm: 0..SLICE_PWM_PERIOD
 void slicer_set_spindle_pwm (uint16_t pwm);           // speed change only (laser mode, S word)
 void slicer_set_coolant (bool flood, bool mist);
+void slicer_set_aux (uint8_t port, bool on);
+bool slicer_set_toolsetter (uint8_t pin, bool active_low);  // toolsetter input (pin 0 = none); false if refused
+void slicer_select_probe (uint8_t probe_id);                // SINK_PROBE_MAIN or SINK_PROBE_TOOLSETTER
+void slicer_set_probe_guard (bool on);
+void slicer_arm_hard_limits (bool on);                      // probe protection during other moves   // auxiliary output P<port> (M62-M65), 0..3
 
 #endif

@@ -377,8 +377,12 @@ static void apply_settings (void)
     put_setting(Setting_StepInvertMask, p.step_invert, log, sizeof(log));
     put_setting(Setting_DirInvertMask, p.dir_invert, log, sizeof(log));
     put_setting(Setting_HomingDirMask, p.home_dir, log, sizeof(log));
-    // homing on, single axis commands ($HX), per axis rates; the sender may set the other bits
-    put_setting(Setting_HomingEnable, homing | 1 | 2 | 512, log, sizeof(log));
+    // homing on, single axis commands ($HX), per axis rates; the sender may set the other bits.
+    // First launch only: homing required before moves (4), so that soft limits are never off
+    // without the user knowing ($X is refused while the machine is not homed)
+    // and machine origin 0 where homing ends, off the switch (8), as Mach3: with hard limits on,
+    // grblHAL then keeps no extra margin at the top and G53 Z0 does not press the switch
+    put_setting(Setting_HomingEnable, homing | 1 | 2 | 512 | (first_homing ? 4 | 8 : 0), log, sizeof(log));
     for(int a = 0; a < AXES && a < N_AXIS; a++) {
         put_setting((setting_id_t)(Setting_AxisHomingSeekRate + a), p.seek[a], log, sizeof(log));
         if(first_rates)     // not in the profile: Mach3's slow approach, then the sender's choice
@@ -388,6 +392,18 @@ static void apply_settings (void)
         put_setting(Setting_HomingCycle_1, 4, log, sizeof(log));
         put_setting(Setting_HomingCycle_2, 1, log, sizeof(log));
         put_setting(Setting_HomingCycle_3, 2, log, sizeof(log));
+        // Keep the homed state after a reset during motion ($676 bit 0 cleared), as Mach3 keeps its
+        // reference after Stop: the bridge always takes the position back from the controller's
+        // counters. Otherwise a probe protection alarm or a Stop silently turns soft limits off
+        double actions;
+        if(get_setting(Setting_ResetActions, &actions))
+            put_setting(Setting_ResetActions, (double)((int)actions & ~1), log, sizeof(log));
+        // Hard limits: a home or limit switch pressed outside homing stops the machine (ALARM:1).
+        // grblHAL then keeps the soft limits a pull-off away from the switches, so jogs are
+        // clipped to the travel ($40) rather than refused: a sender's continuous jog aims exactly
+        // at the limit and would otherwise get error:15 when its rounded position is off by 0.001
+        put_setting(Setting_HardLimitsEnable, 1, log, sizeof(log));
+        put_setting(Setting_JogSoftLimited, 1, log, sizeof(log));
     }
     put_setting(Setting_HomingPulloff, p.pulloff, log, sizeof(log));
     put_setting(Setting_SoftLimitsEnable, p.soft_limits, log, sizeof(log));

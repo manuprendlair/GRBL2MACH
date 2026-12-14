@@ -272,6 +272,62 @@ function Test-Outputs {
     Check ($err -match "position checks after runs: 2 ok, 0 mismatch") "position check after each of the two runs"
 }
 
+function Test-SpindleDirection {
+    "=== outputs: spindle direction from the Mach3 profile (SpinCW = Output8 -> OUT2, SpinCCW = Output10 -> OUT4)"
+    $dir = Join-Path $OutDir "spindle_dir"; $log = Join-Path $dir "fake.log"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    Remove-Item (Join-Path $dir "MACH3.xml*") -ErrorAction SilentlyContinue
+    $xml = Join-Path $dir "MACH3.xml"
+    $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot "mach3_test.xml"), [Text.Encoding]::GetEncoding(28591))
+    $text = $text -replace "<SpinCW>[^<]*</SpinCW>", "<SpinCW>8</SpinCW>" -replace "<SpinCCW>[^<]*</SpinCCW>", "<SpinCCW>10</SpinCCW>"
+    [IO.File]::WriteAllText($xml, $text, [Text.Encoding]::GetEncoding(28591))
+    $s = Start-Sim "-f `"$log`" --mach3 `"$xml`"" $dir ($Port + 43)
+    try {
+        foreach ($line in '$X', 'M3 S12000', 'M5', 'M4 S12000', 'M3', 'M4', 'M5') {
+            Invoke-Line $s $line | Out-Null
+            Start-Sleep -Milliseconds 300   # outputs at rest are switched after a short pause
+        }
+    } finally { Stop-Sim $s }
+    $err = Get-Content (Join-Path $dir "sim_stderr.txt") -Raw
+    $seq = (@(Select-String -Path $log -Pattern "OUTPUTS 0x([0-9A-F]{2}) -> 0x([0-9A-F]{2})" | ForEach-Object { $_.Matches[0].Groups[2].Value })) -join ","
+    Check ($err -match "spindle OUT2 \(ccw OUT4\)") "profile read: spindle OUT2, ccw OUT4"
+    Check ($seq -eq "02,00,08,02,08,00") "M3 = OUT2, M5 = off, M4 = OUT4 only, M3/M4 switch directly (got $seq)"
+}
+
+function Test-AuxOutputs {
+    "=== outputs: auxiliary outputs M64/M65 P0..P3 = OUT1..OUT4 (spindle on OUT4, ccw on OUT3)"
+    $dir = Join-Path $OutDir "aux_out"; $log = Join-Path $dir "fake.log"
+    $s = Start-Sim "-f `"$log`" --rnr-out spindle=4,ccw=3" $dir ($Port + 44)
+    $resp = @{}
+    try {
+        foreach ($line in '$X', 'M64 P1', 'M65 P1', 'M3 S12000', 'M64 P0', 'M65 P0', 'M5', 'M64 P3', 'M65 P3') {
+            $resp[$line] = Invoke-Line $s $line
+            Start-Sleep -Milliseconds 300   # outputs at rest are switched after a short pause
+        }
+        # an auxiliary output switched during a move does not stop it: it follows once the move is over
+        Invoke-GCode $s "G21 G91;G1 X5 F600" | Out-Null
+        Start-Sleep -Milliseconds 100
+        Invoke-Line $s 'M64 P1' | Out-Null
+        Wait-State $s "Idle" | Out-Null
+        Start-Sleep -Milliseconds 300
+        Invoke-Line $s 'M65 P1' | Out-Null
+        Start-Sleep -Milliseconds 300
+        # last: after an error grblHAL refuses every G-code line until a reset
+        $resp['M64 P4'] = Invoke-Line $s 'M64 P4'
+    } finally { Stop-Sim $s }
+    $r = Read-FakeLog $log
+    $err = Get-Content (Join-Path $dir "sim_stderr.txt") -Raw
+    $changes = @(Select-String -Path $log -Pattern "OUTPUTS 0x([0-9A-F]{2}) -> 0x([0-9A-F]{2}) pwm=\d+ pos=(-?\d+)" | ForEach-Object {
+        $g = $_.Matches[0].Groups; [pscustomobject]@{ to = $g[2].Value; x = [int]$g[3].Value } })
+    $seq = ($changes | ForEach-Object { $_.to }) -join ","
+    Check (($resp['M64 P1'] -match "(?m)^ok") -and ($resp['M64 P4'] -match "error:")) "M64 P1 accepted, M64 P4 refused (4 outputs: P0..P3)"
+    Check ($seq -eq "02,00,08,09,08,00,02,00") "P1 = OUT2, P0 = OUT1 with the spindle on OUT4, P3 ignored (got $seq)"
+    Check ($err -match "M64 P3 ignored: OUT4 is the spindle") "M64 P3 on the spindle output reported"
+    $mid = @($changes | Select-Object -Skip 6 | Select-Object -First 1)
+    $slices = @($r.Frames | Where-Object { $_.op -eq 4 }); $sum = ($slices | ForEach-Object { $_.d[0] } | Measure-Object -Sum).Sum
+    Check ($mid.Count -eq 1 -and $mid[0].x -eq $sum -and $sum -gt 0 -and $r.Stats.starved -eq 0) "M64 during a move: OUT2 switched once the move had run ($sum steps, X=$($mid[0].x)), no underrun"
+}
+
 function Test-PwmRange {
     "=== outputs: spindle PWM range `$35/`$36 (`$30=24000, spindle on OUT1)"
     $dir = Join-Path $OutDir "pwm_range"; $log = Join-Path $dir "fake.log"
@@ -365,6 +421,84 @@ function Test-Home {
     Check ($err -match "mismatch" -and $err -notmatch "POSITION MISMATCH") "no position mismatch ($(([regex]::Match($err, 'position checks[^\r\n]*')).Value))"
 }
 
+function Test-HardLimits {
+    "=== home: hard limits (`$21=1): homing works, then a move past the Z switch (soft limits off) stops with ALARM:1"
+    $dir = Join-Path $OutDir "hardlimits"; $log = Join-Path $dir "fake.log"
+    $sw = @(2000, 1500, 1000)
+    $s = Start-Sim "-f `"$log`" --rnr-in xhome=3low,yhome=3low,zhome=3low,probe=2" $dir ($Port + 7) @{ GRBL2MACH_FAKE_HOME = "$($sw[0]),$($sw[1]),$($sw[2]),99999999"; GRBL2MACH_FAKE_HOME_HYST = "120" }
+    try {
+        $spm = Get-StepsPerMm $s
+        foreach ($l in '$22=1', '$23=0', '$44=4', '$45=1', '$46=2', '$24=50', '$25=300', '$27=0.5', '$20=0', '$21=1') { Invoke-Line $s $l | Out-Null }
+        $out = Invoke-Line $s '$H'
+        $homed = Wait-State $s "Idle" 60000
+        Send-Sim $s "G21 G91 G1 Z5 F300`n"
+        $alarm = ""; for ($i = 0; $i -lt 60 -and $alarm -notmatch "ALARM:"; $i++) { Start-Sleep -Milliseconds 100; $alarm += Read-Sim $s }
+        $stopped = Get-MPos (Wait-State $s "Alarm" 5000)
+        Send-Sim $s ([string][char]0x18); Start-Sleep -Milliseconds 500; Read-Sim $s | Out-Null
+        Invoke-Line $s '$X' | Out-Null
+        Invoke-GCode $s "G91 G1 Z-2 F300"
+        $away = Wait-State $s "Idle"
+    } finally { Stop-Sim $s }
+    $err = Get-Content (Join-Path $dir "sim_stderr.txt") -Raw
+    $r = Read-FakeLog $log
+    Check ($out -match "(?m)^ok" -and $homed -match "Idle") "`$H with `$21=1: completed (switches pressed during homing do not raise ALARM:1)"
+    Check ($alarm -match "ALARM:1(\D|$)" -and $err -match "limit switch pressed") "move past the Z switch: ALARM:1 ($(($alarm -replace '\s+', ' ').Trim()))"
+    # the switch is 0.5 mm above the end of homing: the machine must stop well before the 5 mm
+    $zUp = $stopped[2] - (Get-MPos $homed)[2]
+    Check ($zUp -gt 0.4 -and $zUp -lt 1.5) "machine stopped just past the switch (Z +$([math]::Round($zUp, 3)) mm of 5)"
+    Check ($away -match "Idle") "`$X, then a move away from the switch runs"
+    Check ($r.Stats.rejected -eq 0 -and $r.Stats.seq_errors -eq 0) "no rejected slice, no sequence error"
+}
+
+function Test-TwoProbes {
+    "=== probe: main probe on IN2 (contact at Z = -500 steps), toolsetter on IN5 (`$450=5, contact at Z = -300 steps)"
+    $dir = Join-Path $OutDir "two_probes"; $log = Join-Path $dir "fake.log"
+    $fakeEnv = @{ GRBL2MACH_FAKE_PROBE_Z = "-500"; GRBL2MACH_FAKE_PROBE_PIN = "2"; GRBL2MACH_FAKE_TOOLSETTER = "5,-300" }
+    $s = Start-Sim "-f `"$log`" --rnr-in probe=2" $dir ($Port + 45) $fakeEnv
+    $alarm = {
+        param($line)
+        Send-Sim $s "$line`n"
+        $out = ""; for ($i = 0; $i -lt 80 -and $out -notmatch "ALARM:"; $i++) { Start-Sleep -Milliseconds 100; $out += Read-Sim $s }
+        Wait-State $s "Alarm" 5000 | Out-Null
+        Send-Sim $s ([string][char]0x18); Start-Sleep -Milliseconds 500; Read-Sim $s | Out-Null
+        Invoke-Line $s '$X' | Out-Null
+        $out
+    }
+    try {
+        $spm = Get-StepsPerMm $s
+        Invoke-Line $s '$X' | Out-Null
+        $same = Invoke-Line $s '$450=2'
+        Invoke-Line $s '$450=5' | Out-Null
+        $p1 = Invoke-Line $s "G21 G91 G38.2 P1 Z-10 F100"
+        Wait-State $s "Idle" | Out-Null
+        Invoke-GCode $s "G91 G0 Z2"; Wait-State $s "Idle" | Out-Null
+        # P0 (main probe) from above the toolsetter: the toolsetter touches first
+        $other = & $alarm "G91 G38.2 Z-10 F100"
+        Invoke-GCode $s "G91 G0 Z2"; Wait-State $s "Idle" | Out-Null
+        $noGuard = Invoke-Line $s "G91 G1 Z-0.2 F200"     # touches nothing yet: no protection needed
+        Wait-State $s "Idle" | Out-Null
+        Invoke-Line $s '$452=1' | Out-Null
+        $touched = & $alarm "G91 G1 Z-10 F200"
+        Invoke-Line $s '$452=0' | Out-Null
+        Invoke-Line $s '$450=0' | Out-Null
+        Invoke-GCode $s "G91 G0 Z2"; Wait-State $s "Idle" | Out-Null
+        $none = & $alarm "G91 G38.2 P1 Z-10 F100"
+        $p0 = Invoke-Line $s "G91 G38.2 Z-10 F100"
+        Wait-State $s "Idle" | Out-Null
+    } finally { Stop-Sim $s }
+    $err = Get-Content (Join-Path $dir "sim_stderr.txt") -Raw
+    $zOf = { param($text) $m = [regex]::Match($text, "\[PRB:[-0-9.]+,[-0-9.]+,([-0-9.]+)(,[-0-9.]+)*:(\d)\]"); if ($m.Success -and $m.Groups[3].Value -eq "1") { [math]::Round([double]$m.Groups[1].Value * $spm[2]) } else { $null } }
+    $cfgs = @(Select-String -Path $log -Pattern "op=0x0F .*pins=([0-9A-F]{20})" | ForEach-Object { $_.Matches[0].Groups[1].Value.Substring(16, 2) })
+    Check ($same -match "error:") "`$450 refused on the main probe input (IN2)"
+    Check ((& $zOf $p1) -eq -300) "G38.2 P1: stopped on the toolsetter (Z=$(& $zOf $p1) steps)"
+    Check ($cfgs -contains "15" -and $cfgs[-1] -eq "12") "controller configured for IN5, then back to IN2 (probe bytes: $($cfgs -join ','))"
+    Check ($other -match "ALARM:13" -and $err -match "toolsetter touched during a main probe probing move") "toolsetter touched while probing with the main probe: ALARM:13"
+    Check ($noGuard -match "(?m)^ok") "a move that touches nothing runs"
+    Check ($touched -match "ALARM:13" -and $err -match "touched during a move at") "`$452=1: toolsetter touched during a G1: ALARM:13"
+    Check ($none -match "ALARM:13" -and $err -match "toolsetter, which has no input") "`$450=0: G38.2 P1 dropped with ALARM:13"
+    Check ((& $zOf $p0) -eq -500) "G38.2 (main probe) after all that: contact at Z=$(& $zOf $p0) steps"
+}
+
 function Test-Probe {
     "=== probe: G38.2 with contact (probe at Z = -2 mm), then without contact (ALARM:5)"
     $dir = Join-Path $OutDir "probe"; $log = Join-Path $dir "fake.log"
@@ -424,12 +558,14 @@ function Test-Mach3 {
     } finally { Stop-Sim $s }
     $err = Get-Content (Join-Path $dir "sim_stderr.txt") -Raw
     $val = { param($id) [regex]::Match($set, "(?m)^\`$$id=([-0-9.]+)").Groups[1].Value }
-    $got = (@(100, 101, 102, 103, 110, 112, 120, 121, 130, 131, 132, 2, 3, 20, 22, 23, 27, 30, 190, 192) | ForEach-Object { "`$$_=$(& $val $_)" }) -join " "
+    $got = (@(100, 101, 102, 103, 110, 112, 120, 121, 130, 131, 132, 2, 3, 20, 21, 22, 23, 27, 30, 40, 190, 192, 676) | ForEach-Object { "`$$_=$(& $val $_)" }) -join " "
     "  settings: $got"
     Check ([double](& $val 100) -eq 801.5 -and [double](& $val 101) -eq 806.5 -and [math]::Abs([double](& $val 102) - 803.9) -lt 0.001) "steps/mm from Steps0..2"
     Check ([double](& $val 110) -eq 799.8 -and [double](& $val 112) -eq 499.98 -and [double](& $val 121) -eq 35) "max rates from Vel0..2 (mm/s x 60), accelerations from Acc0..2"
     Check ([double](& $val 130) -eq 285 -and [double](& $val 131) -eq 376 -and [double](& $val 132) -eq 50) "max travel from the soft limits (Max - Min)"
-    Check ((& $val 2) -eq "15" -and (& $val 3) -eq "8" -and (& $val 20) -eq "1" -and (& $val 22) -eq "515" -and (& $val 23) -eq "0") "step/dir inversion, soft limits, homing on (single axis, per-axis rates), homing direction"
+    Check ((& $val 2) -eq "15" -and (& $val 3) -eq "8" -and (& $val 20) -eq "1" -and (& $val 22) -eq "655" -and (& $val 23) -eq "0") "step/dir inversion, soft limits, homing on (single axis, per-axis rates, required before moves, origin 0 where homing ends, 128 = `$676 bit 0 cleared), homing direction"
+    Check (((& $val 676) -band 1) -eq 0) "homed state kept after a reset during motion (`$676=$(& $val 676), bit 0 cleared)"
+    Check ((& $val 21) -eq "1" -and (& $val 40) -eq "1") "hard limits on, jogs clipped to the travel (`$21=$(& $val 21), `$40=$(& $val 40))"
     Check ([double](& $val 190) -eq 639.8 -and [double](& $val 192) -eq 400 -and [double](& $val 27) -eq 0.5 -and [double](& $val 30) -eq 24000) "homing seek = RefSpeed % of the max rate, pull-off from the plugin, spindle max from the pulley"
     $cfg = Select-String -Path $log -Pattern "op=0x0F .*" | Select-Object -First 1
     Check ($cfg.Line -match "khz=100 slice_ms=5 invert=0x8F pins=00730073007300701200") "configuration frame identical to Mach3's (invert 0x8F, 100 kHz, pins)"
@@ -950,10 +1086,10 @@ if ($Scenario -in "motion", "all") { Test-Motion }
 if ($Scenario -in "watchdog", "all") { Test-Watchdog }
 if ($Scenario -in "reset", "all") { Test-Reset }
 if ($Scenario -in "estop", "all") { Test-EStop $false; Test-EStop $true; Test-EStopAtStart }
-if ($Scenario -in "outputs", "all") { Test-Outputs; Test-PwmRange }
+if ($Scenario -in "outputs", "all") { Test-Outputs; Test-SpindleDirection; Test-AuxOutputs; Test-PwmRange }
 if ($Scenario -in "pins", "all") { Test-Pins }
-if ($Scenario -in "home", "all") { Test-Home }
-if ($Scenario -in "probe", "all") { Test-Probe }
+if ($Scenario -in "home", "all") { Test-Home; Test-HardLimits }
+if ($Scenario -in "probe", "all") { Test-Probe; Test-TwoProbes }
 if ($Scenario -in "mach3", "all") { Test-Mach3 }
 if ($Scenario -in "pace", "all") { Test-Pace }
 if ($Scenario -in "jogs", "all") { Test-Jogs }

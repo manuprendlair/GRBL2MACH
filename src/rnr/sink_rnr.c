@@ -68,6 +68,8 @@ typedef struct {
     rnr_thread_t thread;
     rnr_mutex_t lock;
     rnr_options_t opt;
+    rnr_input_t active_probe;   // probe input declared to the controller by the last configuration frame (I/O thread)
+    bool main_was, tool_was;    // probe inputs in the previous status report (I/O thread)
 
     // shared, protected by lock
     slice_t queue[RNR_QUEUE];
@@ -83,6 +85,13 @@ typedef struct {
     bool estop_input;           // the controller reports its e-stop input active
     bool inputs_known;          // status.inputs comes from the controller
     slice_outputs_t latest;     // outputs last set by the core
+    // Probes: the controller watches one probe input, the one its configuration frame declares.
+    // The bridge declares the selected one before each probing run and watches the other itself.
+    rnr_input_t toolsetter;     // toolsetter input (pin 0 = none)
+    uint8_t probe_sel;          // SINK_PROBE_MAIN or SINK_PROBE_TOOLSETTER
+    bool probe_guard;           // a probe touching during a move that is not a probing move stops it
+    int probe_alert;            // probe_alert_t, taken by take_probe_alert
+    bool probe_forced;          // contact at the end of the last probing move: reported until the core has its result
     // Homing / probing move that the controller cut short by itself (switch, contact): its
     // remaining slices are dropped and the switch is reported to the core until the next move
     bool cut_active;
@@ -180,10 +189,17 @@ static uint8_t out_bit (uint8_t n)
     return n >= 1 && n <= 4 ? (uint8_t)(1u << (n - 1)) : 0;
 }
 
-// Core outputs -> controller outputs OUT1..OUT4
+// Controller outputs given to the spindle and the coolant by the profile (or --rnr-out)
+static uint8_t function_outputs (const rnr_sink_t *s)
+{
+    return out_bit(s->opt.spindle_out) | out_bit(s->opt.spindle_ccw_out) | out_bit(s->opt.flood_out) | out_bit(s->opt.mist_out);
+}
+
+// Core outputs -> controller outputs OUT1..OUT4. Auxiliary output P<n> (M62-M65) drives OUT<n+1>,
+// unless that output belongs to the spindle or the coolant.
 static uint8_t map_outputs (const rnr_sink_t *s, uint8_t flags)
 {
-    uint8_t out = 0;
+    uint8_t out = (uint8_t)((flags / SLICE_OUT_AUX0) & 0x0F & ~function_outputs(s));
 
     if(flags & SLICE_OUT_SPINDLE)
         out |= out_bit((flags & SLICE_OUT_SPINDLE_CCW) && s->opt.spindle_ccw_out ? s->opt.spindle_ccw_out : s->opt.spindle_out);
@@ -229,8 +245,11 @@ static int send_configure (rnr_sink_t *s)
     rnr_config_t cfg = { .pulse_khz = s->opt.pulse_khz ? s->opt.pulse_khz : 100, .slice_ms = SLICE_MS, .step_dir_invert = s->opt.step_dir_invert };
     if(s->opt.pins_raw)
         memcpy(cfg.pins, s->opt.pins, RNR_PIN_BYTES);
-    else
-        rnr_encode_pins(cfg.pins, &s->opt.inputs);
+    else {
+        rnr_inputs_t inputs = s->opt.inputs;
+        inputs.probe = s->active_probe;
+        rnr_encode_pins(cfg.pins, &inputs);
+    }
 
     rnr_build_configure(buf, 0, &cfg);
 
@@ -254,7 +273,10 @@ static const char *const run_kinds[] = { "program", "homing seek", "homing pull-
 static void report_run (rnr_sink_t *s)
 {
     if(s->run_kind != Slice_Program && s->run_kind != Slice_Jog) {
-        fprintf(stderr, "[rnr] %s %c: %u slices, ", run_kinds[s->run_kind], "XYZA"[s->run_axis & 3], s->run_slices);
+        if(s->run_kind == Slice_Probe)  // (the axis is that of homing moves only)
+            fprintf(stderr, "[rnr] %s: %u slices, ", run_kinds[s->run_kind], s->run_slices);
+        else
+            fprintf(stderr, "[rnr] %s %c: %u slices, ", run_kinds[s->run_kind], "XYZA"[s->run_axis & 3], s->run_slices);
         if(s->min_lead > 1e8)
             fprintf(stderr, "lead not measured");
         else
@@ -428,8 +450,97 @@ static void track_controller (rnr_sink_t *s, const rnr_status_t *st, uint64_t no
     s->busy_until = now + (uint64_t)(s->run_slices - best) * SLICE_US;
 }
 
+// Stops the machine for a probe protection event: same as stop(), the core then resets
+// (take_probe_alert). Lock held.
+static void probe_alert_locked (rnr_sink_t *s, probe_alert_t alert)
+{
+    s->probe_alert = alert;
+    s->stop_request = true;
+    s->blocked = true;
+    s->cut_active = false;
+    s->resync_pending = false;
+    s->probe_contact = false;
+    s->probe_forced = false;
+    s->halted = false;
+    s->qcount = 0;
+}
+
+static const char *probe_name (uint8_t id)
+{
+    return id == SINK_PROBE_TOOLSETTER ? "toolsetter" : "main probe";
+}
+
+// Before a probing run: declares the selected probe to the controller (it stops on that input
+// only). False if the toolsetter is selected but has no input: the machine is stopped.
+static bool select_probe_input (rnr_sink_t *s)
+{
+    rnr_mutex_lock(&s->lock);
+    uint8_t sel = s->probe_sel;
+    rnr_input_t want = sel == SINK_PROBE_TOOLSETTER ? s->toolsetter : s->opt.inputs.probe;
+    if(want.pin == 0) {
+        probe_alert_locked(s, Probe_Alert_NoToolsetter);
+        rnr_mutex_unlock(&s->lock);
+        fprintf(stderr, "[rnr] probing with the %s, which has no input: move dropped\n", probe_name(sel));
+        return false;
+    }
+    rnr_mutex_unlock(&s->lock);
+
+    bool change = want.pin != s->active_probe.pin || want.active_low != s->active_probe.active_low;
+    fprintf(stderr, "[rnr] probing with the %s on IN%u%s%s\n", probe_name(sel), want.pin,
+             want.active_low ? " (active low)" : "", change ? ": controller configured for it" : "");
+    if(change) {
+        s->active_probe = want;
+        if(send_configure(s) != RNR_IO_OK) {
+            set_fault(s, "write failed", false);
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Probe protection, on every status report: a probe that starts touching while the controller
+// is not watching it. During a probing move, the probe not selected (the controller watches the
+// selected one); during any other move (program, jog, homing), either probe (if the guard is on). Rising edges only:
+// a probe still touching when a move starts (retract after a contact) does not stop it.
+static void watch_probes (rnr_sink_t *s, const rnr_status_t *st)
+{
+    rnr_mutex_lock(&s->lock);
+    rnr_input_t tool = s->toolsetter;
+    uint8_t sel = s->probe_sel;
+    bool guard = s->probe_guard, blocked = s->blocked;
+    rnr_mutex_unlock(&s->lock);
+
+    bool main_on = input_on(&s->opt.inputs.probe, st->inputs), tool_on = input_on(&tool, st->inputs);
+    bool main_hit = main_on && !s->main_was, tool_hit = tool_on && !s->tool_was;
+    s->main_was = main_on;
+    s->tool_was = tool_on;
+
+    if(!s->run_open || blocked || !(main_hit || tool_hit))
+        return;
+
+    probe_alert_t alert = Probe_Alert_None;
+    if(s->run_kind == Slice_Probe) {
+        if(sel == SINK_PROBE_TOOLSETTER ? main_hit : tool_hit)
+            alert = Probe_Alert_OtherProbe;
+    } else if(guard)   // program, jog and homing moves alike
+        alert = Probe_Alert_Touched;
+
+    if(alert != Probe_Alert_None) {
+        fprintf(stderr, "[rnr] %s touched during a %s at X=%d Y=%d Z=%d A=%d: machine stopped\n",
+                 main_hit ? "main probe" : "toolsetter",
+                 alert == Probe_Alert_OtherProbe ? (sel == SINK_PROBE_TOOLSETTER ? "toolsetter probing move" : "main probe probing move") : "move",
+                 st->live_steps[0], st->live_steps[1], st->live_steps[2], st->live_steps[3]);
+        rnr_mutex_lock(&s->lock);
+        probe_alert_locked(s, alert);
+        rnr_mutex_unlock(&s->lock);
+    }
+}
+
 static void on_status (rnr_sink_t *s, const rnr_status_t *st, uint64_t now)
 {
+    watch_probes(s, st);
+
     // sequence numbers wrap every 65536 frames (5.5 min of slices): compare once, then remember
     if(s->run_open && !s->run_armed && (int16_t)(st->ack_seq - s->run_arm_seq) >= 0)
         s->run_armed = true;
@@ -492,7 +603,7 @@ static void on_status (rnr_sink_t *s, const rnr_status_t *st, uint64_t now)
         // homing: the slicer resets its step count at rest (take_resync); probing: the end of the
         // probing cycle does it, together with the core's position (get_probe_result)
         if(probe)
-            s->probe_contact = true;
+            s->probe_contact = s->probe_forced = true;
         else
             s->resync_pending = true;
         rnr_mutex_unlock(&s->lock);
@@ -771,8 +882,9 @@ static void io_thread (void *arg)
                 break;
             }
 
-            uint8_t outputs = map_outputs(s, slice.out.flags);
-            if(s->run_open && outputs != s->outputs) {
+            // Auxiliary outputs (M64/M65) do not close a run: they switch once it is over
+            uint8_t outputs = map_outputs(s, slice.out.flags), functions = function_outputs(s);
+            if(s->run_open && (outputs & functions) != (s->outputs & functions)) {
                 // An output switches between two moves (M3, M5, M8...: the core waits for the end of
                 // motion before it changes them). Close the run and switch once every slice before
                 // has run, so that the spindle does not start or stop early.
@@ -786,6 +898,8 @@ static void io_thread (void *arg)
             }
             if(!s->run_open && !(st.state == RnrState_Ready && (int16_t)(st.ack_seq - s->seq) >= 0))
                 break;  // a new run only once the controller is ready (the previous run over), as Mach3
+            if(!s->run_open && slice.kind == Slice_Probe && !select_probe_input(s))
+                break;  // no toolsetter input: the move is dropped (take_probe_alert reports it)
             if(!s->run_open && (apply_outputs(s, slice.out) != RNR_IO_OK)) {
                 set_fault(s, "output write failed", false);
                 break;
@@ -952,6 +1066,7 @@ static void rnr_stop (slice_sink_t *sink)
     s->cut_active = false;
     s->resync_pending = false;
     s->probe_contact = false;
+    s->probe_forced = false;
     s->halted = false;
     s->qcount = 0;
     rnr_mutex_unlock(&s->lock);
@@ -991,6 +1106,11 @@ static bool rnr_get_halted_position (slice_sink_t *sink, int32_t position[SLICE_
 static void rnr_set_outputs (slice_sink_t *sink, slice_outputs_t out)
 {
     rnr_sink_t *s = sink->ctx;
+
+    uint8_t taken = (uint8_t)((out.flags & ~s->latest.flags) / SLICE_OUT_AUX0) & function_outputs(s);
+    for(int n = 0; n < 4; n++)
+        if(taken & (1u << n))
+            fprintf(stderr, "[rnr] M64 P%d ignored: OUT%d is the spindle or coolant output\n", n, n + 1);
 
     rnr_mutex_lock(&s->lock);
     s->latest = out;
@@ -1044,6 +1164,7 @@ static bool rnr_get_probe_result (slice_sink_t *sink, int32_t position[SLICE_AXE
         if(ok) {
             *contact = s->probe_contact;
             s->probe_contact = false;
+            s->probe_forced = false;    // the core has its result: the input alone tells the probe state again
             s->resync_pending = false;
             for(int a = 0; a < SLICE_AXES; a++) {
                 position[a] = a < RNR_AXES ? s->status.live_steps[a] : 0;
@@ -1068,6 +1189,8 @@ static bool rnr_get_inputs (slice_sink_t *sink, sink_inputs_t *in)
     rnr_mutex_lock(&s->lock);
     bool known = s->inputs_known;
     uint16_t raw = s->status.inputs;
+    rnr_input_t tool = s->toolsetter;
+    uint8_t sel = s->probe_sel;
     rnr_mutex_unlock(&s->lock);
 
     memset(in, 0, sizeof(*in));
@@ -1076,15 +1199,15 @@ static bool rnr_get_inputs (slice_sink_t *sink, sink_inputs_t *in)
         in->limit_pos |= (uint8_t)(input_on(&cfg->limit_pos[a], raw) << a);
         in->limit_neg |= (uint8_t)(input_on(&cfg->limit_neg[a], raw) << a);
     }
-    in->probe = input_on(&cfg->probe, raw);
+    in->main_probe = input_on(&cfg->probe, raw);
+    in->toolsetter = input_on(&tool, raw);
+    in->probe = sel == SINK_PROBE_TOOLSETTER ? in->toolsetter : in->main_probe;
     rnr_mutex_lock(&s->lock);
-    if(s->cut_active) {
-        // the controller stopped on it: it is triggered, whatever the next status says
-        if(s->cut_kind == Slice_HomeSeek)
-            in->home |= (uint8_t)(1u << s->cut_axis);
-        else if(s->cut_kind == Slice_Probe)
-            in->probe = true;
-    }
+    // the controller stopped on it: it is triggered, whatever the next status says
+    if(s->cut_active && s->cut_kind == Slice_HomeSeek)
+        in->home |= (uint8_t)(1u << s->cut_axis);
+    if(s->probe_forced)
+        in->probe = true;
     rnr_mutex_unlock(&s->lock);
 
     return known;
@@ -1148,6 +1271,51 @@ static void rnr_close (slice_sink_t *sink)
     free(sink);
 }
 
+static bool rnr_set_toolsetter (slice_sink_t *sink, uint8_t pin, bool active_low)
+{
+    rnr_sink_t *s = sink->ctx;
+
+    if(pin && pin == s->opt.inputs.probe.pin)
+        return false;   // one input cannot be both probes
+
+    rnr_mutex_lock(&s->lock);
+    s->toolsetter.pin = pin;
+    s->toolsetter.active_low = active_low;
+    rnr_mutex_unlock(&s->lock);
+
+    return true;
+}
+
+static void rnr_select_probe (slice_sink_t *sink, uint8_t probe_id)
+{
+    rnr_sink_t *s = sink->ctx;
+
+    rnr_mutex_lock(&s->lock);
+    s->probe_sel = probe_id == SINK_PROBE_TOOLSETTER ? SINK_PROBE_TOOLSETTER : SINK_PROBE_MAIN;
+    rnr_mutex_unlock(&s->lock);
+}
+
+static void rnr_set_probe_guard (slice_sink_t *sink, bool on)
+{
+    rnr_sink_t *s = sink->ctx;
+
+    rnr_mutex_lock(&s->lock);
+    s->probe_guard = on;
+    rnr_mutex_unlock(&s->lock);
+}
+
+static int rnr_take_probe_alert (slice_sink_t *sink)
+{
+    rnr_sink_t *s = sink->ctx;
+
+    rnr_mutex_lock(&s->lock);
+    int alert = s->probe_alert;
+    s->probe_alert = Probe_Alert_None;
+    rnr_mutex_unlock(&s->lock);
+
+    return alert;
+}
+
 static void rnr_stop_jog (slice_sink_t *sink)
 {
     rnr_sink_t *s = sink->ctx;
@@ -1208,6 +1376,7 @@ slice_sink_t *sink_rnr_open (rnr_transport_t *t, const rnr_options_t *opt)
     s->t = t;
     if(opt)
         s->opt = *opt;
+    s->active_probe = s->opt.inputs.probe;
     int lead_ms = s->opt.lead_ms ? s->opt.lead_ms : RNR_LEAD_DEFAULT_MS;
     s->lead = lead_ms / SLICE_MS;
     // A run starts with that much motion queued. The simulator only runs 5% faster than the machine,
@@ -1262,6 +1431,10 @@ slice_sink_t *sink_rnr_open (rnr_transport_t *t, const rnr_options_t *opt)
     sink->disarm = rnr_disarm;
     sink->stop_jog = rnr_stop_jog;
     sink->reconnect = s->opt.reconnect ? rnr_reconnect : NULL;
+    sink->set_toolsetter = rnr_set_toolsetter;
+    sink->select_probe = rnr_select_probe;
+    sink->set_probe_guard = rnr_set_probe_guard;
+    sink->take_probe_alert = rnr_take_probe_alert;
     sink->ctx = s;
 
     return sink;
