@@ -21,6 +21,8 @@ endif()
 add_compile_definitions(F_CPU=16000000)
 # GRBL2MACH: X, Y, Z and A, the four axes of the RNR controller (the upstream simulator builds 3)
 add_compile_definitions(N_AXIS=4)
+# GRBL2MACH: expressions, O-word flow control and named parameters, needed by tc.macro and the G65 macros
+add_compile_definitions(NGC_EXPRESSIONS_ENABLE=1)
 #add_compile_definitions(SQUARING_ENABLED=1)
 
 # Capture the effective build-time flags for the -v/--version output.

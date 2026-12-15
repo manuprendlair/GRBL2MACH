@@ -21,6 +21,7 @@
 
 // Path of MACH3.xml in the directory of the executable
 void mach3_default_path (char *path, size_t size, const char *argv0);
+void program_dir_path (char *out, size_t size, const char *argv0, const char *name);
 
 // Loads the profile. Returns false (and a message in err) if it is missing or cannot be used.
 bool mach3_load (const char *path, char *err, size_t err_size);

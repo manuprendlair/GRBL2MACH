@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #ifdef WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -211,7 +212,7 @@ void print_usage(const char* badarg)
       "                         by a double-click, without arguments or with -u; no arguments then means -u -p 23 -n).\n"
       "    --no-gui           : GRBL2MACH: run in the console as before, without the status window.\n"
       "    --check-mach3 <file> : GRBL2MACH: say whether a Mach3 profile can be used, then exit.\n"
-	  "    -d <directory>     : directory to mount as local filing system.\n"
+	  "    -d <directory>     : directory to mount as the SD card. default = SD next to the program\n"
       "    -c<comment_char>   : character to print before each line from grbl.  default = '#'\n"
       "    -n                 : no comments before grbl response lines.\n"
       "    -v                 : print version and build information.\n"
@@ -446,13 +447,25 @@ static bool client_connected (void)
 #endif
 }
 
+// Emulated SD card: the folder given by -d, else the folder SD next to the program
+// (created if missing). It holds G-code files ($F), G65 Pnnn.macro and tc.macro.
 void board_init (void)
 {
-	if(fsdir) {
-		fs_stream_init();
-        if(!fs_posix_mount("/", fsdir))
-			printf("No such directory: %s\n", fsdir);
-	}
+    static char sd_dir[1024];
+
+    if(!fsdir) {
+        program_dir_path(sd_dir, sizeof(sd_dir), progname, "SD");
+#ifdef WIN32
+        CreateDirectoryA(sd_dir, NULL);
+#else
+        mkdir(sd_dir, 0755);
+#endif
+        fsdir = sd_dir;
+    }
+
+    fs_stream_init();
+    if(!fs_posix_mount("/", fsdir))
+        printf("No such directory: %s\n", fsdir);
 }
 
 static int bridge_main(int argc, char *argv[])

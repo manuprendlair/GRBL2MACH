@@ -169,6 +169,8 @@ FLASHMEM static int fs_stat (const char *filename, vfs_stat_t *st)
 {
     struct stat f;
 
+    memset(st, 0, sizeof(vfs_stat_t)); // fs_stat sets only some mode bits: the others (hidden...) must read 0
+
     if((vfs_errno = stat(get_path(filename), &f)) == 0) {
         st->st_size = f.st_size;
         if(!(st->st_mode.directory = (f.st_mode & S_IFMT) == S_IFDIR))

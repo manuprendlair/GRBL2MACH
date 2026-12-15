@@ -138,7 +138,8 @@ static uint8_t output_number (int index)
     return pin >= 1 && pin <= 4 ? (uint8_t)pin : 0;
 }
 
-void mach3_default_path (char *out, size_t size, const char *argv0)
+// Path of a file or folder next to the program, whatever the current folder
+void program_dir_path (char *out, size_t size, const char *argv0, const char *name)
 {
     char exe[1024] = "";
 
@@ -161,7 +162,12 @@ void mach3_default_path (char *out, size_t size, const char *argv0)
         slash[1] = 0;
     else
         exe[0] = 0;
-    snprintf(out, size, "%s%s", exe, MACH3_PROFILE_NAME);
+    snprintf(out, size, "%s%s", exe, name);
+}
+
+void mach3_default_path (char *out, size_t size, const char *argv0)
+{
+    program_dir_path(out, size, argv0, MACH3_PROFILE_NAME);
 }
 
 bool mach3_loaded (void)

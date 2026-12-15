@@ -14,12 +14,13 @@
 #   outputs  : M3 / M8 / M5 M9 around two moves: spindle PWM and outputs switched in step with the
 #              motion (before the first slice, between the runs, after the last one), slices carry them.
 #   pins     : configuration frame input bytes computed from --rnr-in, compared with Mach3's frames.
+#   sd       : emulated SD card (-d folder): $F listing, running a file, G65 macros, tc.macro on M6.
 #
 # Usage: powershell -File tests\run_fake_board.ps1 [-Scenario motion|watchdog|reset|estop|outputs|pins|all]
 #                       [-GCode "G21 G91 G1 X10 F600"] [-Expect "2500,0,0"] [-OutDir folder] [-Immediate]
 
 param(
-    [ValidateSet("motion", "watchdog", "reset", "estop", "outputs", "pins", "home", "probe", "mach3", "pace", "jogs", "unplug", "client", "stop", "jog", "lead", "stall", "dwell", "sync", "long", "all")] [string]$Scenario = "all",
+    [ValidateSet("motion", "watchdog", "reset", "estop", "outputs", "pins", "home", "probe", "mach3", "pace", "jogs", "unplug", "client", "stop", "jog", "lead", "stall", "dwell", "sync", "sd", "long", "all")] [string]$Scenario = "all",
     [string]$GCode = "G21 G91 G1 X10 F600",
     [string]$Expect = "2500,0,0",
     [string]$OutDir = "$env:TEMP\grbl2mach_fake",
@@ -1082,6 +1083,40 @@ function Test-Jogs {
     Check ($err -notmatch "POSITION MISMATCH") "no position mismatch ($(([regex]::Match($err, 'position checks[^;\r\n]*')).Value))"
 }
 
+function Test-SdCard {
+    "--- sd: emulated SD card (-d folder): `$F listing, file run, G65 macros, tc.macro on M6"
+    $dir = Join-Path $OutDir "sd"; $log = Join-Path $dir "fake.log"; $sd = Join-Path $dir "SD"
+    Remove-Item $sd -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $sd | Out-Null
+    Set-Content (Join-Path $sd "prog.nc") "G21 G91`nG1 X2 F600`nM30" -Encoding ascii
+    Set-Content (Join-Path $sd "P100.macro") "G91 G1 X[#7] F600`nG90`nM99" -Encoding ascii
+    Set-Content (Join-Path $sd "P101.macro") "#100=[#1*2]`nG91 G1 X[#100/10] F600`nM99" -Encoding ascii
+    Set-Content (Join-Path $sd "tc.macro") "G91 G1 Y1 F600`nM61 Q#<_selected_tool>`nM99" -Encoding ascii
+    $s = Start-Sim "-f `"$log`" -d `"$sd`"" $dir ($Port + 46)
+    try {
+        Invoke-Line $s '$X' | Out-Null
+        $info = Invoke-Line $s '$I'
+        $list = Invoke-Line $s '$F'; "  `$F: " + ($list -replace "\r?\n", " | ")
+        Invoke-Line $s '$F=/prog.nc' | Out-Null
+        Start-Sleep -Milliseconds 500
+        $p1 = Get-MPos (Wait-State $s "Idle")
+        Invoke-GCode $s "G65 P100 D1;G4 P0"
+        $p2 = Get-MPos (Wait-State $s "Idle")
+        Invoke-GCode $s "G65 P101 A5;G4 P0"
+        $p3 = Get-MPos (Wait-State $s "Idle")
+        Invoke-GCode $s "T2 M6;G4 P0"
+        $p4 = Get-MPos (Wait-State $s "Idle")
+        $tool = Invoke-Line $s '$G'
+    } finally { Stop-Sim $s }
+    Check ($info -match "ATC=1") "`$I reports ATC=1 when tc.macro is on the card"
+    Check ($list -match "prog\.nc" -and $list -match "tc\.macro") "`$F lists the card's files"
+    Check ($p1[0] -eq 2) "`$F=/prog.nc ran the file (X=$($p1[0]))"
+    Check ($p2[0] -eq 3) "G65 P100 D1 ran P100.macro, D read as #7 (X=$($p2[0]))"
+    Check ($p3[0] -eq 4) "G65 P101 A5 ran P101.macro with an expression on its argument (X=$($p3[0]))"
+    Check ($p4[1] -eq 1) "T2 M6 ran tc.macro (Y=$($p4[1]))"
+    Check ($tool -match "T2") "tool 2 in the spindle after the change ($(($tool -split "`n")[0].Trim()))"
+}
+
 if ($Scenario -in "motion", "all") { Test-Motion }
 if ($Scenario -in "watchdog", "all") { Test-Watchdog }
 if ($Scenario -in "reset", "all") { Test-Reset }
@@ -1101,6 +1136,7 @@ if ($Scenario -in "lead", "all") { Test-LeadOption }
 if ($Scenario -in "stall", "all") { Test-CoreStall $false; Test-CoreStall $true }
 if ($Scenario -in "dwell", "all") { Test-Dwell }
 if ($Scenario -in "sync", "all") { Test-Sync }
+if ($Scenario -in "sd", "all") { Test-SdCard }
 if ($Scenario -eq "long") { Test-Long }     # 6 minutes: not part of "all"
 
 if ($script:failures -eq 0) { "RESULT: PASS"; exit 0 } else { "RESULT: FAIL ($script:failures)"; exit 1 }

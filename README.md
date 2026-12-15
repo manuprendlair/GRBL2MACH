@@ -56,7 +56,7 @@ are kept in `EEPROM.DAT`, next to the program; the machine profile is `MACH3.xml
 The bridge reads `EEPROM.DAT` from the folder it is started in: the installer's shortcuts start it
 in its own folder; started from elsewhere, it creates a blank `EEPROM.DAT` there.
 An update keeps both. To set up another PC the same way, install the program there, then copy these
-two files from the first PC's program folder into the new one, bridge closed. gSender keeps its own
+two files and the `SD` folder from the first PC's program folder into the new one, bridge closed. gSender keeps its own
 settings (probe distances, retraction, jog speeds...): export them from gSender's settings page and
 import them on the other PC.
 
@@ -561,6 +561,64 @@ of this repository (double-click it). Open the `.xml`, edit, save as
 saved byte for byte, edits touch nothing else, and its GRBL2MACH view equals what the bridge
 computes.
 
+## SD card emulation (files, macros, tool change)
+
+grblHAL boards usually carry an SD card for G-code files and macros. The bridge has none: the folder
+`SD` next to the program plays its part. It is created at the first launch; `-d <folder>` mounts
+another folder instead. Senders see it as grblHAL's SD card, and anything copied into the folder is
+seen at once, without restarting the bridge (except `tc.macro`, see below).
+
+### Files
+
+- `$F` lists the files (extensions nc, ncc, ngc, cnc, gcode, txt, text, tap, macro).
+- `$F=/part.nc` runs a file from the card, as if the sender streamed it.
+- Expressions (`#100=[#1*2]`, `G1 X[#100]`), named parameters (`#<_x>`, `#<_current_tool>`...) and
+  O-word flow control (`o100 if`, `while`, `repeat`...) are on. Lines sent by the sender can use
+  expressions too; full flow control (loops, subroutines) only works in files on the card.
+- `(debug, X is #<_x>)` prints a message when `$534=1`.
+
+### Macros (`G65`)
+
+`G65 P<n>` runs the file `P<n>.macro` from the card. The words of the call become parameters: `A` is
+`#1`, `B` is `#2`, `C` is `#3`, `I` `#4`, `J` `#5`, `K` `#6`, `D` `#7`, `E` `#8`, `F` `#9`, `H` `#11`,
+`M` `#13`, `Q` `#17`, `R` `#18`, `S` `#19`, `T` `#20`, `U`-`Z` `#21`-`#26`. A macro ends with `M99`.
+
+P1 to P99 are taken by grblHAL's built-in macros (for example `G65 P1 Q<n>` reads setting `$n`, and
+`G65 P5 Q1` selects the toolsetter): number your own macros from 100. Example, `SD\P100.macro`:
+
+```
+; G65 P100 D<distance>: move X by D in relative mode, then back to absolute
+G91 G1 X[#7] F600
+G90
+M99
+```
+
+A gSender macro button can then hold the single line `G65 P100 D10`. A macro reads any grblHAL setting
+with `PRM[n]` (for example `PRM[110]`, the X maximum rate).
+
+After an error (for example `error:39` for a macro file that does not exist), grblHAL refuses the next
+G-code lines with the same error until a `$` command (`$G`, which gSender sends all the time) or a
+reset clears it: a streamed program stops at its first error.
+
+### Tool change (`tc.macro`)
+
+When `SD\tc.macro` exists at launch, grblHAL hands every `M6` over to it: the macro does the whole
+change (moves, spindle, measuring) and the sender only sees M6 complete. `$I` then reports `ATC=1`,
+which senders such as gSender use to detect an automatic tool changer. Restart the bridge after
+adding or removing `tc.macro`.
+
+- In the macro, `#<_current_tool>` is the tool in the spindle and `#<_selected_tool>` the one asked
+  for by `T`.
+- The macro must end with `M61 Q#<_selected_tool>` (then `M99`), to tell grblHAL which tool is now in
+  the spindle; otherwise the tool number does not change.
+- `M6 T0` does not run the macro unless `$675` bit 0 is set; `$675` bit 1 makes M6 fail when
+  `tc.macro` is missing.
+- Moves in a tool change macro are usually written in machine coordinates (`G53 G0 X.. Y..`), so that
+  they do not depend on the work offset.
+
+Status: files, `G65` macros and `tc.macro` are checked on the fake controller
+(`tests\run_fake_board.ps1 -Scenario sd`); not yet with a real tool changer.
+
 ## Tests
 
 `tests/run_slices.ps1` (Windows PowerShell) starts the simulator, sends G-code over TCP, waits
@@ -736,6 +794,8 @@ and `$31` when its Spindle/Laser switch is used: set them to the same values in 
    fake controller only). ~~Mach3 XML profile importer.~~ Done.
 7. Hardening: behaviour on failures during a job and PC timing margins. In progress.
 8. Next: tests on a low-end dedicated PC, feedback from other boards and machines.
+9. ~~SD card emulation: files, G65 macros, `tc.macro`.~~ Done (fake controller). Next: an automatic
+   tool changer of the RapidChange kind driven by `tc.macro`, then probing cycles as `G65` macros.
 
 ## Safety
 
