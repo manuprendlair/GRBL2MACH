@@ -1,0 +1,88 @@
+; P600.macro - GRBL2MACH screw-on collet nut tool changer: settings
+;
+; Based on the RapidChange ATC macros for grblHAL
+; (https://github.com/greilick-industries/rcatc-scripts-grblhal),
+; Copyright (C) 2024 Greilick Industries LLC, GPL-3.0.
+; Modified for GRBL2MACH (rack given by its first and last pocket, tightening by a
+; probing move that stops on the torque limiter switch).
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; version 3 of the License. It is distributed WITHOUT ANY WARRANTY; see
+; <https://www.gnu.org/licenses/>.
+;
+; Run once with G65 P600, and at every start with the startup block: $N0=G65P600
+; All positions are MACHINE coordinates (G53), in millimetres.
+
+; ******** RACK ********
+; Number of pockets. Pocket n holds tool n.
+#<_atc_pockets> = 1
+; X Y of pocket 1 (centre of the pocket)
+#<_atc_p1_x> = 0
+#<_atc_p1_y> = 0
+; X Y of the last pocket (ignored when there is a single pocket)
+#<_atc_pn_x> = 0
+#<_atc_pn_y> = 0
+
+; ******** UNLOADING (spindle reverse, M4) ********
+; Z where the bottom of the collet nut (on the spindle) enters its pocket; the spindle
+; starts turning _atc_spin_above higher
+#<_atc_entry_z> = 0
+; Z the spindle goes down to, turning, to unscrew the nut (the pocket nut is spring
+; loaded and drops by itself while it unscrews)
+#<_atc_lock_z> = 0
+; Seconds spent turning at the unscrew height before rising (still turning); 0 = rise at once
+#<_atc_unload_dwell> = 0
+; Seconds to let the spindle reach its speed before going down
+#<_atc_unload_spin_wait> = 1
+#<_atc_unload_rpm> = 1500
+
+; ******** LOADING (spindle forward, M3) ********
+; Z where the spindle thread meets the thread of the nut waiting in its pocket
+#<_atc_thread_z> = 0
+; Tightening goes at most this far below the thread contact
+#<_atc_load_travel> = 3
+#<_atc_load_rpm> = 1500
+; Seconds to let the spindle reach its speed before going down (the nut is tightened
+; by the spindle inertia when the torque limiter slips)
+#<_atc_load_spin_wait> = 1
+
+; ******** COMMON ********
+; The spindle starts turning this far above the nut entry / the thread contact
+#<_atc_spin_above> = 5
+; Feed rate of the moves while the spindle turns over the pocket (mm/min)
+#<_atc_feed> = 1000
+; Z for every move over the rack and to the tool length sensor (0 = highest)
+#<_atc_safe_z> = 0
+
+; ******** TORQUE LIMITER (tightening) ********
+; 1 = tightening is a probing move that must end on the torque limiter switch
+;     (wired in parallel with the 3D probe); no trigger = pause with a message.
+; 0 = plain move down to the maximum travel, the switch is not checked.
+#<_atc_limiter> = 1
+; 1 = pause when the switch did not trip; 0 = only a message, the change goes on
+#<_atc_no_trip_pause> = 1
+
+; ******** CONFIRMATION ********
+; 1 = pause (M0) after each unload and load so that the operator checks the spindle
+#<_atc_confirm> = 0
+
+; ******** MANUAL CHANGE (tools without a pocket) ********
+#<_atc_manual_x> = 0
+#<_atc_manual_y> = 0
+
+; ******** TOOL LENGTH ********
+; 1 = measure the tool on the tool length sensor after loading it (sensor at G59.3)
+#<_atc_measure> = 0
+; Machine Z where the measuring probe starts
+#<_atc_measure_start_z> = -5
+; Probe distance and feed for the first touch, then retract and second touch
+#<_atc_seek_dist> = 50
+#<_atc_seek_feed> = 300
+#<_atc_retract_dist> = 2
+#<_atc_set_feed> = 40
+
+; ******** END OF SETTINGS ********
+#1600 = 1
+(print, ATC settings loaded, pockets: #<_atc_pockets>)
+M99

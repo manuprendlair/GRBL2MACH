@@ -14,13 +14,14 @@
 #   outputs  : M3 / M8 / M5 M9 around two moves: spindle PWM and outputs switched in step with the
 #              motion (before the first slice, between the runs, after the last one), slices carry them.
 #   pins     : configuration frame input bytes computed from --rnr-in, compared with Mach3's frames.
+#   atc      : macros\atc tool changer macros: pocket positions, tightening on the limiter (probe), no-trip pause.
 #   sd       : emulated SD card (-d folder): $F listing, running a file, G65 macros, tc.macro on M6.
 #
 # Usage: powershell -File tests\run_fake_board.ps1 [-Scenario motion|watchdog|reset|estop|outputs|pins|all]
 #                       [-GCode "G21 G91 G1 X10 F600"] [-Expect "2500,0,0"] [-OutDir folder] [-Immediate]
 
 param(
-    [ValidateSet("motion", "watchdog", "reset", "estop", "outputs", "pins", "home", "probe", "mach3", "pace", "jogs", "unplug", "client", "stop", "jog", "lead", "stall", "dwell", "sync", "sd", "long", "all")] [string]$Scenario = "all",
+    [ValidateSet("motion", "watchdog", "reset", "estop", "outputs", "pins", "home", "probe", "mach3", "pace", "jogs", "unplug", "client", "stop", "jog", "lead", "stall", "dwell", "sync", "sd", "atc", "long", "all")] [string]$Scenario = "all",
     [string]$GCode = "G21 G91 G1 X10 F600",
     [string]$Expect = "2500,0,0",
     [string]$OutDir = "$env:TEMP\grbl2mach_fake",
@@ -1117,6 +1118,54 @@ function Test-SdCard {
     Check ($tool -match "T2") "tool 2 in the spindle after the change ($(($tool -split "`n")[0].Trim()))"
 }
 
+function Test-Atc {
+    "--- atc: tc.macro + P600.macro from macros\atc (rack of 3, single pocket, limiter not tripping)"
+    $dir = Join-Path $OutDir "atc"; $log = Join-Path $dir "fake.log"; $sd = Join-Path $dir "SD"
+    Remove-Item $sd -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $sd | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot "..\macros\atc\*.macro") $sd
+    # the 3D probe (and the torque limiter wired with it) triggers below Z = -22 mm (250 steps/mm)
+    $s = Start-Sim "-f `"$log`" -d `"$sd`" --rnr-in probe=2" $dir ($Port + 47) @{ GRBL2MACH_FAKE_PROBE_Z = "-5500" }
+    $msgs = ""
+    try {
+        $spm = Get-StepsPerMm $s
+        Invoke-Line $s '$X' | Out-Null
+        Invoke-Line $s '$452=0' | Out-Null      # the fake probe is a Z threshold: it would trip the unload strokes
+        $early = Invoke-Line $s "T1 M6"
+        Invoke-Line $s '$G' | Out-Null      # clears the error, as a sender does
+        $msgs += Invoke-Line $s "G65 P600"
+        Invoke-GCode $s ("#<_atc_pockets>=3;#<_atc_p1_x>=10;#<_atc_p1_y>=20;#<_atc_pn_x>=30;#<_atc_pn_y>=40;" +
+                         "#<_atc_entry_z>=-15;#<_atc_lock_z>=-25;#<_atc_thread_z>=-20;#<_atc_load_travel>=3;#<_atc_spin_above>=5;#<_atc_safe_z>=-2;" +
+                         "#<_atc_load_spin_wait>=0;#<_atc_unload_spin_wait>=0;#<_atc_unload_dwell>=0.5;#<_atc_feed>=2000")
+        $msgs += Invoke-Line $s "T2 M6"; $msgs += Invoke-Line $s "G4 P0"
+        $p2 = Get-MPos (Wait-State $s "Idle"); $t2 = Invoke-Line $s '$G'
+        $msgs += Invoke-Line $s "T3 M6"; $msgs += Invoke-Line $s "G4 P0"
+        $p3 = Get-MPos (Wait-State $s "Idle"); $t3 = Invoke-Line $s '$G'
+        # single pocket: the last pocket is ignored
+        Invoke-GCode $s "M61 Q0;#<_atc_pockets>=1;#<_atc_pn_x>=99;#<_atc_pn_y>=99"   # tool 3 would have no pocket left
+        $msgs += Invoke-Line $s "T1 M6"; $msgs += Invoke-Line $s "G4 P0"
+        $p1 = Get-MPos (Wait-State $s "Idle"); $t1 = Invoke-Line $s '$G'
+        # pocket higher than the probe: the limiter does not trip, the macro pauses
+        Invoke-GCode $s "#<_atc_pockets>=2;#<_atc_pn_x>=30;#<_atc_pn_y>=40;#<_atc_thread_z>=-10"
+        Send-Sim $s "T2 M6`n"
+        $hold = ""; for ($i = 0; $i -lt 100 -and $hold -notmatch "did not trip"; $i++) { Start-Sleep -Milliseconds 100; $hold += Read-Sim $s }
+        Wait-State $s "Hold:0|Hold:1|Hold" 10000 | Out-Null
+        Send-Sim $s "~"
+        $msgs += $hold + (Invoke-Line $s "G4 P0")
+        $p4 = Get-MPos (Wait-State $s "Idle"); $t4 = Invoke-Line $s '$G'
+    } finally { Stop-Sim $s }
+    $r = Read-FakeLog $log
+    "  messages: " + ((($msgs -split "`n") | Where-Object { $_ -match "MSG|error" } | ForEach-Object { $_.Trim() }) -join " | ")
+    Check ($early -match "error") "M6 refused before P600 has run ($(($early -replace '\s+', ' ').Trim()))"
+    Check ($msgs -notmatch "error:") "no error during the changes"
+    Check ($p2[0] -eq 20 -and $p2[1] -eq 30 -and $p2[2] -eq -2 -and $t2 -match "T2 ") "T2 loaded from pocket 2, halfway between pocket 1 and 3 (X$($p2[0]) Y$($p2[1]) Z$($p2[2]))"
+    Check ($p3[0] -eq 30 -and $p3[1] -eq 40 -and $t3 -match "T3 ") "T3 loaded from the last pocket (X$($p3[0]) Y$($p3[1]))"
+    Check ($p1[0] -eq 10 -and $p1[1] -eq 20 -and $t1 -match "T1 ") "single pocket: T1 at pocket 1, last pocket ignored (X$($p1[0]) Y$($p1[1]))"
+    Check ($hold -match "did not trip" -and $t4 -match "T2 ") "limiter not tripped: pause with a message, change completed after cycle start"
+    Check ($msgs -match "Tool 2\.000 in the spindle") "macro messages reach the sender"
+    Check ($r.Stats.rejected -eq 0 -and $r.Stats.seq_errors -eq 0) "no rejected slice, no sequence error"
+}
+
 if ($Scenario -in "motion", "all") { Test-Motion }
 if ($Scenario -in "watchdog", "all") { Test-Watchdog }
 if ($Scenario -in "reset", "all") { Test-Reset }
@@ -1137,6 +1186,7 @@ if ($Scenario -in "stall", "all") { Test-CoreStall $false; Test-CoreStall $true 
 if ($Scenario -in "dwell", "all") { Test-Dwell }
 if ($Scenario -in "sync", "all") { Test-Sync }
 if ($Scenario -in "sd", "all") { Test-SdCard }
+if ($Scenario -in "atc", "all") { Test-Atc }
 if ($Scenario -eq "long") { Test-Long }     # 6 minutes: not part of "all"
 
 if ($script:failures -eq 0) { "RESULT: PASS"; exit 0 } else { "RESULT: FAIL ($script:failures)"; exit 1 }
