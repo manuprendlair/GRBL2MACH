@@ -1206,7 +1206,7 @@ function Test-Atc {
     } finally { Stop-Sim $s }
     $r = Read-FakeLog $log
     "  messages: " + ((($msgs -split "`n") | Where-Object { $_ -match "MSG|error" } | ForEach-Object { $_.Trim() }) -join " | ")
-    Check ($early -match "error") "M6 refused before P600 has run ($(($early -replace '\s+', ' ').Trim()))"
+    Check ($early -match "ATC settings loaded" -and $early -match "heights not set" -and $early -match "error") "first M6: P600.macro loaded by tc.macro, change refused while the heights are 0 ($(($early -replace '\s+', ' ').Trim()))"
     Check ($msgs -notmatch "error:") "no error during the changes"
     Check ($p2[0] -eq 20 -and $p2[1] -eq 30 -and $p2[2] -eq -2 -and $t2 -match "T2 ") "T2 loaded from pocket 2, halfway between pocket 1 and 3 (X$($p2[0]) Y$($p2[1]) Z$($p2[2]))"
     Check ($p3[0] -eq 30 -and $p3[1] -eq 40 -and $t3 -match "T3 ") "T3 loaded from the last pocket (X$($p3[0]) Y$($p3[1]))"

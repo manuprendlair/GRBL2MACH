@@ -20,9 +20,13 @@
 ; Last measured lengths: #1611, #1612, ... (#[1610 + tool]), until the bridge restarts.
 
 ; ************ VALIDATION ************
+; settings: loaded from P600.macro on the first tool change after the bridge starts
 o100 if [#1600 NE 1]
-  (abort, ATC settings not loaded: run G65 P600, or set the startup block $N0=G65P600)
+  G65 P600
 o100 endif
+o101 if [#1600 NE 1]
+  (abort, ATC settings not loaded: P600.macro missing from the SD folder, or it does not end with #1600 = 1)
+o101 endif
 o105 if [#<_atc_entry_z> EQ 0 OR #<_atc_lock_z> EQ 0 OR #<_atc_thread_z> EQ 0]
   (abort, ATC heights not set in P600.macro: _atc_entry_z, _atc_lock_z and _atc_thread_z)
 o105 endif

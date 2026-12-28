@@ -66,6 +66,7 @@ Source: "grbl2mach-start.cmd"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\COPYING"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\tools\mach3_editor.html"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\macros\atc\*.macro"; DestDir: "{app}\macros\atc"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\GRBL2MACH"; Filename: "{app}\grbl2mach.exe"; WorkingDir: "{app}"

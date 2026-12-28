@@ -11,7 +11,9 @@
 ; version 3 of the License. It is distributed WITHOUT ANY WARRANTY; see
 ; <https://www.gnu.org/licenses/>.
 ;
-; Run once with G65 P600, and at every start with the startup block: $N0=G65P600
+; tc.macro loads it by itself on the first tool change after the bridge starts; after editing
+; it, run G65 P600 (or restart the bridge). One setting per line, "#<_atc_name> = value": the
+; setup assistant rewrites these lines and keeps the rest of the file.
 ; All positions are MACHINE coordinates (G53), in millimetres.
 
 ; ******** RACK ********

@@ -647,8 +647,12 @@ adding or removing `tc.macro`.
 
 `macros\atc\tc.macro` and `P600.macro` drive a changer of the "rapid change" kind: each tool
 waits in a rack pocket in its collet nut, and the spindle screws the nut on (M3) or off (M4) over
-the pocket. Copy both files to `SD`, fill in `P600.macro` (machine coordinates), run `G65 P600`
-(or set the startup block `$N0=G65P600`), and set `$675=1` so that `M6 T0` also runs the macro.
+the pocket. The installer puts both files in `macros\atc` next to the program; copy them to `SD`
+(only with a changer: with `tc.macro` in `SD`, every `M6` goes to it), fill in `P600.macro`
+(machine coordinates), restart the bridge, and set `$675=1` so that `M6 T0` also runs the macro.
+`tc.macro` loads `P600.macro` by itself on the first tool change; after editing it, run `G65 P600`.
+To work without the changer for a while (manual tool changes again), rename `SD\tc.macro` (for
+example to `tc.macro.off`), restart the bridge and reconnect the sender.
 
 - Rack: X/Y of the first and last pockets and the number of pockets; pocket n holds tool n.
 - Unloading: the spindle turns in reverse, goes down into the pocket, and rises still turning.
