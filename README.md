@@ -879,11 +879,15 @@ and `$31` when its Spindle/Laser switch is used: set them to the same values in 
 - 0.1.8: two probes, hard limits, `SD` folder with `G65` macros and `tc.macro`, macros for a screw-on collet
   nut changer, update notice.
 
-**Next**
-- Tool changer setup assistant in the GRBL2MACH window: positions and heights taken from the machine, retries,
+**Before 1.0.0**
+- Tool changer settings page in the GRBL2MACH window: positions and heights taken from the machine, retries,
   manual change position, test of a load and an unload, changer on/off, instead of editing `P600.macro` by hand.
 - Probing tab in the same window: measure the tool in the spindle in one click, and compensate the travel of
   the 3D probe before it triggers (in Z, and in X and Y for each stylus).
+
+Version 1.0.0 comes once these two are done and tested on the machine.
+
+**Also planned**
 - A visible *Settings* button for the options that are now in the title bar menu.
 - The reason of a failed tool change check shown in the window.
 
