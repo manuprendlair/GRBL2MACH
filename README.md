@@ -1,7 +1,8 @@
 # GRBL2MACH
 
-**[⬇ Download GRBL2MACH 0.1.7 for Windows: GRBL2MACH-0.1.7-setup.exe](https://github.com/manuprendlair/GRBL2MACH/raw/master/release/GRBL2MACH-0.1.7-setup.exe)**
-(installer, nothing to compile; see [Install on Windows](#install-on-windows-nothing-to-compile))
+**[⬇ Download GRBL2MACH for Windows: GRBL2MACH-setup.exe](https://github.com/manuprendlair/GRBL2MACH/releases/latest/download/GRBL2MACH-setup.exe)**
+(latest release, installer, nothing to compile; see [Install on Windows](#install-on-windows-nothing-to-compile);
+[release notes](https://github.com/manuprendlair/GRBL2MACH/releases/latest))
 
 Drive Mach3-era Chinese USB motion controllers (the "RNR Eco Motion 2.0" family, including the red
 4-axis Bitsensor boards) from **gSender** or any other GRBL-compatible sender.
@@ -30,8 +31,9 @@ GRBL2MACH replaces the simulated hardware with the USB controller.
 
 ## Install on Windows (nothing to compile)
 
-**[Download the installer: GRBL2MACH-0.1.7-setup.exe](https://github.com/manuprendlair/GRBL2MACH/raw/master/release/GRBL2MACH-0.1.7-setup.exe)**
-(the [release](release) folder holds it).
+**[Download the installer: GRBL2MACH-setup.exe](https://github.com/manuprendlair/GRBL2MACH/releases/latest/download/GRBL2MACH-setup.exe)**
+(latest [release](https://github.com/manuprendlair/GRBL2MACH/releases/latest); earlier versions are on the
+[releases](https://github.com/manuprendlair/GRBL2MACH/releases) page).
 
 You need: Windows 10 or 11 (64-bit), a board with the USB IDs given under
 [Target hardware](#target-hardware), your Mach3 profile (the `.xml` file in your Mach3 folder, for
