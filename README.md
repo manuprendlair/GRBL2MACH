@@ -1,5 +1,8 @@
 # GRBL2MACH
 
+**[⬇ Download GRBL2MACH 0.1.7 for Windows: GRBL2MACH-0.1.7-setup.exe](https://github.com/manuprendlair/GRBL2MACH/raw/master/release/GRBL2MACH-0.1.7-setup.exe)**
+(installer, nothing to compile; see [Install on Windows](#install-on-windows-nothing-to-compile))
+
 Drive Mach3-era Chinese USB motion controllers (the "RNR Eco Motion 2.0" family, including the red
 4-axis Bitsensor boards) from **gSender** or any other GRBL-compatible sender.
 
