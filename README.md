@@ -74,7 +74,14 @@ launches leave these bits as the user set them.
 
 ### Status window
 
-Started from its icon or by a double-click, the bridge shows a small window instead of a console:
+Started from its icon or by a double-click, the bridge shows a small window instead of a console.
+
+**Where are the window's options?** In the menu of its title bar: **right-click the title bar** (or click the
+small icon at its left end, or press *Alt+Space*). It holds the theme (as Windows, light, dark),
+*Check for updates at start* and *About GRBL2MACH*. The machine settings are not there: they are in
+gSender's *Config* page and in the Mach3 profile (*Edit profile*).
+
+What the window shows:
 
 - **Status light**: green when ready or running, orange for an alarm, a feed hold or while it waits
   for the board, red when the board is out of reach, after a fault, on e-stop, or when a problem was
@@ -91,12 +98,10 @@ Started from its icon or by a double-click, the bridge shows a small window inst
   connect again.
 - **Edit profile** opens the profile editor, **Open log** the log of this session. Each start writes
   `logs\grbl2mach-<date>-<time>.log` next to the program; the last 10 are kept.
-- Theme: as Windows, light or dark, from the window menu (right-click the title bar). **About** gives
-  the version and the link to this repository.
 - **Update available**: a few seconds after the start, the bridge asks GitHub for the latest release
   (one request; it sends nothing but the program name and version). When a newer version exists, a
-  button in the top right corner opens its download page. Turn it off with *Check for updates at
-  start* in the window menu. The console mode never checks.
+  button in the top right corner opens its download page. To turn this off: right-click the title bar,
+  untick *Check for updates at start*. The console mode never checks.
 
 If the board is not plugged in at start, the window waits for it. Only one bridge window can be open.
 To use the console as before, start the *GRBL2MACH (console)* shortcut, start `grbl2mach.exe` from a
@@ -453,8 +458,12 @@ toolsetter must trigger first, or the probing ends on ALARM:13. Check it once wi
 over the toolsetter: `G38.2 Z-10 F60 P1` must end on a contact. On the reference machine the 3D
 probe is stiffer than the toolsetter, and the contact repeats within 2 steps (0.003 mm).
 
-gSender's wizard raises Z to a fixed machine height before each move (`G53 G0 Z-5` in 1.6.4; it is
-not a setting): the longest tool and the 3D probe must clear the clamps and the toolsetter there.
+gSender's wizard crosses the table at a fixed machine height, about 10 mm below the top of Z (`G53 G0
+Z-10`; it is not a setting). From the top of Z, it therefore goes *down* before it moves in X and Y. The
+longest tool and the 3D probe must clear the clamps and the toolsetter at that height.
+
+When gSender asks to touch the 3D probe before a probing, hold the contact for about a second: it looks at
+the probe four times a second and can miss a short touch. At rest, a touch on either probe is shown.
 
 gSender runs its wizard only for an `M6` in a program it sends. An `M6` typed in the console goes to
 grblHAL, which stops in the *Tool* state (purple banner) and reads no other command, jogs included:
@@ -645,26 +654,47 @@ adding or removing `tc.macro`.
 
 #### Screw-on collet nut changer (`macros\atc`)
 
-`macros\atc\tc.macro` and `P600.macro` drive a changer of the "rapid change" kind: each tool
+The macros in `macros\atc` drive a changer of the "rapid change" kind: each tool
 waits in a rack pocket in its collet nut, and the spindle screws the nut on (M3) or off (M4) over
-the pocket. The installer puts both files in `macros\atc` next to the program; copy them to `SD`
-(only with a changer: with `tc.macro` in `SD`, every `M6` goes to it), fill in `P600.macro`
-(machine coordinates), restart the bridge, and set `$675=1` so that `M6 T0` also runs the macro.
+the pocket. The installer puts four files in `macros\atc` next to the program: `tc.macro` (the change),
+`P600.macro` (the settings), `P601.macro` (X Y moves) and `P602.macro` (measures a tool fitted by hand). Copy
+them all to `SD` (only with a changer: with `tc.macro` in `SD`, every `M6` goes to it), fill in
+`P600.macro` (machine coordinates), restart the bridge, and set `$675=1` so that `M6 T0` also runs the macro.
 `tc.macro` loads `P600.macro` by itself on the first tool change; after editing it, run `G65 P600`.
 To work without the changer for a while (manual tool changes again), rename `SD\tc.macro` (for
 example to `tc.macro.off`), restart the bridge and reconnect the sender.
+
+**gSender settings with the changer:** in *Config* > *Tool Changing*, turn **Passthrough on** and choose the
+**Ignore** strategy. Otherwise gSender keeps the `M6` of a program for its own wizard and the changer never
+sees it. Without the changer, turn Passthrough off and go back to your usual strategy.
+
+**After each start of the bridge** no tool is known (T0) and no length is applied. If a tool is still in the
+spindle, send `M61 Q<n>` (its number) before the first `M6`, or the macro takes the spindle for empty; then
+measure it (`G65 P602`) before using a work zero made with a measured tool.
 
 - Rack: X/Y of the first and last pockets and the number of pockets; pocket n holds tool n.
 - Unloading: the spindle turns in reverse, goes down into the pocket, and rises still turning.
 - Loading: the spindle turns forward and screws the nut on with a probing move that stops on the
   torque limiter switch (wired with the 3D probe), at most `_atc_load_travel` deep.
+- Retries: when the check finds no tool after loading, the macro loads again, `_atc_load_retries` times (2);
+  `_atc_unload_retries` (0) does the same when a tool is still there after unloading. Then ALARM:50.
+  Both need `_atc_check = 1`. Collet nuts wear out: repeated retries are a sign of it.
+- Tools without a pocket (number above the pocket count, a 3D probe for example): the macro goes to
+  `_atc_manual_x`, `_atc_manual_y` and waits for the tool to be changed by hand, then cycle start. **Set this
+  position**: the default, 0 0, is the machine origin, often hard to reach.
+- Speed and waits: `_atc_xy_speed` (X Y moves, % of the rapid speed), `_atc_load_stop_wait` (seconds in the
+  pocket after tightening, instead of the spindle off delay `$539`).
 - Checks (`_atc_check = 1`), on the tool length sensor at G59.3: before going to the rack for a tool
   (and after any unload), the sensor must touch nothing above the bare spindle nose; after loading,
   a tool must stick out below its nut. A failed check stops everything with `M101` (ALARM:50), so that
   the spindle never goes to pick a tool while the previous one is still on it.
 - Length (`_atc_measure = 1`): measured from the face of the nut and applied with `G43.1`; with
   `_atc_length_tol`, a tool that differs from its last measurement (badly screwed nut, slipped cutter)
-  raises ALARM:50 too. The last lengths are kept until the bridge restarts.
+  raises ALARM:50 too. The last lengths are kept until the bridge restarts. A cutter can shift by some
+  tenths of a millimetre in its collet at each change: do not set the tolerance too tight.
+- Tool fitted by hand: `G65 P602` measures the tool in the spindle and applies its length. Put this line in a
+  gSender macro button. With no tool number (T0) the tool becomes T99, a tool without a pocket.
+- Work zero: make it with a tool that was measured (cutter or 3D probe); the lengths then follow each change.
 
 The sensor plate must be wider than the hole of a collet nut and than the bore of the spindle nose:
 otherwise a bare spindle, or a nut without cutter, is not touched where expected. When Z cannot go
@@ -674,7 +704,8 @@ Z (`$132`), and a tool sticking out less than that below its nut is not seen.
 
 Status: files, `G65` macros and `tc.macro` are checked on the fake controller
 (`tests\run_fake_board.ps1 -Scenario sd` and `-Scenario atc`). The changer cycle (screwing on and off)
-ran on a 1-pocket prototype; the checks and the length measurement not yet.
+ran on a 1-pocket prototype, with the checks, the retries, the length measurement and the change of a 3D probe
+for a cutter. Racks with several pockets are only checked on the fake controller.
 
 ## Tests
 
@@ -783,7 +814,7 @@ Before a long job:
 - Watch the status window (*All messages*) or the console during a first job: the bridge prints one `[rnr] run:` line per run of at least
   a second, and one line per homing or probing move. `underruns` above 0 means the board ran out of motion and stopped abruptly (you can
   usually hear it); `lead min` is the margin that was left. `NO RAMP` after a jog means
-  a motion stopped without its deceleration. `STARVED` means the PC was too busy to prepare the next
+  an axis stopped from speed without its deceleration. `STARVED` means the PC was too busy to prepare the next
   moves in time: the machine paused abruptly, then went on with the program, which loses nothing
   (an abrupt stop at high feed can still lose steps at the motors). Please report either.
 - Close heavy applications, web browser included: with two cores, browsing during a job has caused an underrun. Use a short shielded USB cable, routed away from the VFD and spindle wires:

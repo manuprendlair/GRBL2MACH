@@ -56,6 +56,7 @@
 #define RNR_MAX_UNACKED_EXTRA 25    // beyond the lead: status reports come every ~50 ms, acks lag up to 10 slices
 #define WATCHDOG_MS      500    // no status report for that long = controller lost
 #define REST_MS          50     // margin after the last slice has run before EndOfMotion
+#define ABRUPT_STEPS 8          // steps per slice (1600 steps/s): motors stop from this speed without a ramp
 #define ESTOP_HOLD_MS    300    // an e-stop seen only as a disarm (press shorter than a status period) is held that long
 #define READ_TIMEOUT_MS  2
 #define CONNECT_WAIT_MS  1000
@@ -136,6 +137,7 @@ typedef struct {
     bool run_cut;               // StopJog sent in this run: it dropped slices, steps sent no longer tell where the controller is
     bool cut_pending;           // jog being stopped: StopJog goes out once the start of the ramp is queued
     uint32_t cut_ramp;          // slices sent after StopJog: the deceleration ramp
+    int32_t last_steps;         // fastest axis of the last slice sent, in steps: speed at the end of the run
     uint64_t cut_since;         // PC time of that request
     uint32_t slices_sent, estops_seen, dropped_after_cut;
     bool awaiting_halt;         // stop handled, waiting for a status report that covers it
@@ -972,8 +974,12 @@ static void io_thread (void *arg)
                 set_fault(s, "slice write failed", false);
                 break;
             }
-            for(int a = 0; a < RNR_AXES; a++)
+            s->last_steps = 0;
+            for(int a = 0; a < RNR_AXES; a++) {
                 s->run_sent[a] += slice.steps[a];
+                if(abs(slice.steps[a]) > s->last_steps)
+                    s->last_steps = abs(slice.steps[a]);
+            }
             if(s->run_done_valid && !s->run_cut) {
                 double lead = (double)s->run_slices - controller_done(s, now);
                 if(lead < s->min_lead) {
@@ -1001,8 +1007,10 @@ static void io_thread (void *arg)
         if(s->run_open && !s->cut_pending && (empty || s->outputs_change || s->kind_change) && now > s->busy_until + (uint64_t)REST_MS * 1000u &&
             (int16_t)(st.ack_seq - s->last_slice_seq) >= 0) {
             send_short(s, RnrOp_EndOfMotion, s->outputs);
+            // A slow or very short jog stops in a slice or two: only a stop from speed is a problem
             if(s->run_cut)
-                fprintf(stderr, "[rnr] jog stopped: ramp of %u slices (%u ms)%s\n", s->cut_ramp, s->cut_ramp * SLICE_MS, s->cut_ramp < 3 ? " - NO RAMP" : "");
+                fprintf(stderr, "[rnr] jog stopped: ramp of %u slices (%u ms)%s\n", s->cut_ramp, s->cut_ramp * SLICE_MS,
+                    s->cut_ramp < 3 && s->last_steps > ABRUPT_STEPS ? " - NO RAMP" : "");
             report_run(s);
             s->run_open = false;
             s->kind_change = false;
