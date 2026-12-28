@@ -55,13 +55,44 @@ o120 else
 o120 endif
 #<incremental> = #<_incremental>
 G21 G90
+; the last change (M6 T0) left the spindle checked empty over the sensor (#1601) and the machine
+; has not moved since: no need to check again
+#<empty> = 0
+o125 if [#1601 EQ 1 AND #<old> EQ 0]
+  o126 if [ABS[#<_abs_x> - #5381] LT 0.05 AND ABS[#<_abs_y> - #5382] LT 0.05]
+    o127 if [ABS[#<_abs_z> - #<_atc_safe_z>] LT 0.05]
+      #<empty> = 1
+    o127 endif
+  o126 endif
+o125 endif
+#1601 = 0
 G53 G0 Z[#<_atc_safe_z>]
 
+; attempts left after a failed check (rack pockets only), see _atc_load_retries in P600.macro
+#<load_retries> = 0
+o130 if [EXISTS[#<_atc_load_retries>]]
+  #<load_retries> = #<_atc_load_retries>
+o130 endif
+; spindle stop after tightening: a short wait in the pocket instead of the whole spin-down ($539)
+; when the tool then goes to the sensor, which gives it time to stop
+#<stop_wait> = 1
+o132 if [EXISTS[#<_atc_load_stop_wait>]]
+  #<stop_wait> = #<_atc_load_stop_wait>
+o132 endif
+#<unload_retries> = 0
+o131 if [EXISTS[#<_atc_unload_retries>] AND #<old> LE #<_atc_pockets>]
+  #<unload_retries> = #<_atc_unload_retries>
+o131 endif
+
 ; ************ UNLOAD ************
+; again after a failed spindle empty check, while there are retries left
+#<again> = 1
+o290 while [#<again> EQ 1]
+#<again> = 0
 o300 if [#<old> EQ 0]
   (debug, Spindle empty, nothing to unload)
 o300 elseif [#<old> GT #<_atc_pockets>]
-  G53 G0 X[#<_atc_manual_x>] Y[#<_atc_manual_y>]
+  G65 P601 X[#<_atc_manual_x>] Y[#<_atc_manual_y>]
   (print, Tool #<old> has no pocket: remove it by hand, then cycle start)
   M0
 o300 else
@@ -74,7 +105,7 @@ o300 else
   #<x> = [#<_atc_p1_x> + #<k> * [#<_atc_pn_x> - #<_atc_p1_x>]]
   #<y> = [#<_atc_p1_y> + #<k> * [#<_atc_pn_y> - #<_atc_p1_y>]]
   (debug, Unload tool #<old> in its pocket at X#<x> Y#<y>)
-  G53 G0 X[#<x>] Y[#<y>]
+  G65 P601 X[#<x>] Y[#<y>]
   G53 G0 Z[#<_atc_entry_z> + #<_atc_spin_above>]
   M4 S[#<_atc_unload_rpm>]
   G4 P[#<_atc_unload_spin_wait>]
@@ -86,6 +117,10 @@ o300 else
   o325 endif
   G53 G1 Z[#<_atc_entry_z> + #<_atc_spin_above>] F[#<_atc_feed>]
   G53 G0 Z[#<_atc_safe_z>]
+  ; no spin-down wait ($539) with the check on: the spindle stops on the way to the sensor
+  o326 if [#<_atc_check> EQ 1]
+    G65 P6
+  o326 endif
   M5
   o330 if [#<_atc_confirm> EQ 1]
     (print, Check that tool #<old> stayed in its pocket, then cycle start)
@@ -96,18 +131,18 @@ o300 endif
 ; ************ SPINDLE EMPTY CHECK ************
 ; Before loading a tool, and after any unload: the sensor must touch nothing above the bare
 ; spindle nose (or, when Z cannot go that low, nothing down to the lowest Z).
-o500 if [#<_atc_check> EQ 1 AND [#<old> NE 0 OR [#<new> GT 0 AND #<new> LE #<_atc_pockets>]]]
+o500 if [#<_atc_check> EQ 1 AND #<empty> EQ 0 AND [#<old> NE 0 OR [#<new> GT 0 AND #<new> LE #<_atc_pockets>]]]
   o505 if [#<_atc_empty_z> NE 0]
     #<bottom> = [#<_atc_empty_z> - #<_atc_check_margin>]
   o505 else
     #<bottom> = [#<_atc_nut_z> - #<_atc_check_margin>]
   o505 endif
-  ; not below the Z travel ($132)
-  o506 if [#<bottom> LT [0.2 - PRM[132]]]
-    #<bottom> = [0.2 - PRM[132]]
+  ; not below the Z soft limit: travel ($132) less the homing pull-off ($27), kept with hard limits
+  o506 if [#<bottom> LT [0.2 + PRM[27] - PRM[132]]]
+    #<bottom> = [0.2 + PRM[27] - PRM[132]]
   o506 endif
   G53 G0 Z[#<_atc_safe_z>]
-  G53 G0 X[#5381] Y[#5382]
+  G65 P601 X[#5381] Y[#5382]
   G53 G0 Z[#<_atc_measure_start_z>]
   G91 G38.3 P1 Z[#<bottom> - #<_atc_measure_start_z>] F[#<_atc_seek_feed>]
   G90
@@ -116,20 +151,33 @@ o500 if [#<_atc_check> EQ 1 AND [#<old> NE 0 OR [#<new> GT 0 AND #<new> LE #<_at
   #<touch> = [#5063 + #[5203 + 20 * #5220]]
   G53 G0 Z[#<_atc_safe_z>]
   o510 if [#<hit> EQ 1 AND [#<_atc_empty_z> EQ 0 OR #<touch> GT [#<_atc_empty_z> + #<_atc_check_margin>]]]
-    (print, ATC check failed: something is still in the spindle, sensor touched at Z#<touch>)
-    M101
+    o515 if [#<old> GT 0 AND #<unload_retries> GT 0]
+      (print, Tool #<old> is still in the spindle: unloading it again, retries left: #<unload_retries>)
+      #<unload_retries> = [#<unload_retries> - 1]
+      #<again> = 1
+    o515 else
+      (print, ATC check failed: something is still in the spindle, sensor touched at Z#<touch>)
+      M101
+    o515 endif
   o510 elseif [#<hit> NE 1 AND #<_atc_empty_z> NE 0]
     (print, ATC check failed: no answer from the tool length sensor down to Z#<bottom>)
     M101
   o510 endif
-  (debug, Spindle empty)
+  o520 if [#<new> EQ 0 AND #<again> EQ 0]
+    #1601 = 1
+  o520 endif
 o500 endif
+o290 endwhile
 
 ; ************ LOAD ************
+; again when no tool is found in the spindle, while there are retries left
+#<again> = 1
+o390 while [#<again> EQ 1]
+#<again> = 0
 o400 if [#<new> EQ 0]
   (debug, No tool to load)
 o400 elseif [#<new> GT #<_atc_pockets>]
-  G53 G0 X[#<_atc_manual_x>] Y[#<_atc_manual_y>]
+  G65 P601 X[#<_atc_manual_x>] Y[#<_atc_manual_y>]
   (print, Tool #<new> has no pocket: put it in the spindle by hand, then cycle start)
   M0
 o400 else
@@ -141,7 +189,7 @@ o400 else
   #<x> = [#<_atc_p1_x> + #<k> * [#<_atc_pn_x> - #<_atc_p1_x>]]
   #<y> = [#<_atc_p1_y> + #<k> * [#<_atc_pn_y> - #<_atc_p1_y>]]
   (debug, Load tool #<new> from its pocket at X#<x> Y#<y>)
-  G53 G0 X[#<x>] Y[#<y>]
+  G65 P601 X[#<x>] Y[#<y>]
   G53 G0 Z[#<_atc_thread_z> + #<_atc_spin_above>]
   M3 S[#<_atc_load_rpm>]
   G4 P[#<_atc_load_spin_wait>]
@@ -151,7 +199,13 @@ o400 else
     G91 G38.3 Z[0 - #<_atc_spin_above> - #<_atc_load_travel>] F[#<_atc_feed>]
     G90
     #<tight> = #5070
-    M5
+    o425 if [#<_atc_check> EQ 1 OR #<_atc_measure> EQ 1]
+      G65 P6
+      M5
+      G4 P[#<stop_wait>]
+    o425 else
+      M5
+    o425 endif
     G53 G0 Z[#<_atc_safe_z>]
     o430 if [#<tight> NE 1 AND #<_atc_no_trip_pause> EQ 1]
       (print, Torque limiter did not trip: tool #<new> may not be tight. Check it, then cycle start)
@@ -178,7 +232,7 @@ o400 endif
 o600 if [#<new> NE 0 AND [#<_atc_check> EQ 1 OR #<_atc_measure> EQ 1]]
   G49
   G53 G0 Z[#<_atc_safe_z>]
-  G53 G0 X[#5381] Y[#5382]
+  G65 P601 X[#5381] Y[#5382]
   G53 G0 Z[#<_atc_measure_start_z>]
   o605 if [#<_atc_check> EQ 1 AND #<_atc_empty_z> NE 0]
     #<bottom> = [#<_atc_empty_z> - #<_atc_check_margin>]
@@ -187,8 +241,8 @@ o600 if [#<new> NE 0 AND [#<_atc_check> EQ 1 OR #<_atc_measure> EQ 1]]
   o605 else
     #<bottom> = [#<_atc_measure_start_z> - #<_atc_seek_dist>]
   o605 endif
-  o606 if [#<bottom> LT [0.2 - PRM[132]]]
-    #<bottom> = [0.2 - PRM[132]]
+  o606 if [#<bottom> LT [0.2 + PRM[27] - PRM[132]]]
+    #<bottom> = [0.2 + PRM[27] - PRM[132]]
   o606 endif
   G91 G38.3 P1 Z[#<bottom> - #<_atc_measure_start_z>] F[#<_atc_seek_feed>]
   G90
@@ -196,10 +250,16 @@ o600 if [#<new> NE 0 AND [#<_atc_check> EQ 1 OR #<_atc_measure> EQ 1]]
   #<touch> = [#5063 + #[5203 + 20 * #5220]]
   o610 if [#<hit> NE 1 OR [#<_atc_check> EQ 1 AND #<touch> LE [#<_atc_nut_z> + #<_atc_check_margin>]]]
     G53 G0 Z[#<_atc_safe_z>]
-    M61 Q0
-    (print, ATC check failed: no tool in the spindle after loading tool #<new>)
-    M101
-  o610 endif
+    o615 if [#<new> LE #<_atc_pockets> AND #<load_retries> GT 0]
+      (print, Tool #<new> not taken: loading it again, retries left: #<load_retries>)
+      #<load_retries> = [#<load_retries> - 1]
+      #<again> = 1
+    o615 else
+      M61 Q0
+      (print, ATC check failed: no tool in the spindle after loading tool #<new>)
+      M101
+    o615 endif
+  o610 else
   o620 if [#<_atc_measure> EQ 1]
     G91 G0 Z[#<_atc_retract_dist>]
     G38.2 P1 Z[0 - #<_atc_retract_dist> - 1] F[#<_atc_set_feed>]
@@ -219,7 +279,9 @@ o600 if [#<new> NE 0 AND [#<_atc_check> EQ 1 OR #<_atc_measure> EQ 1]]
     G43.1 Z[#<length>]
     (print, Tool #<new> measured: length #<length>)
   o630 endif
+  o610 endif
 o600 endif
+o390 endwhile
 M61 Q[#<new>]
 
 ; ************ TEARDOWN ************

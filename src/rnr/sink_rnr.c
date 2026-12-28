@@ -256,6 +256,21 @@ static int send_configure (rnr_sink_t *s)
     return send_frame(s, buf);
 }
 
+// Configuration frame sent after the connection (arming, probe switch): the controller forgets
+// the spindle speed then, and a slice carries the outputs but not the speed. A spindle already
+// turning would stop: send both again.
+static int reconfigure (rnr_sink_t *s)
+{
+    int r = send_configure(s);
+
+    if(r == RNR_IO_OK && s->pwm)
+        r = send_pwm(s, s->pwm);
+    if(r == RNR_IO_OK && s->outputs)
+        r = send_short(s, RnrOp_SetOutputs, s->outputs);
+
+    return r;
+}
+
 static int send_positions (rnr_sink_t *s, const int32_t steps[RNR_AXES])
 {
     uint8_t buf[RNR_OUT_BYTES];
@@ -350,7 +365,7 @@ static bool arm (rnr_sink_t *s, const rnr_status_t *st)
     if(send_short(s, RnrOp_PreReset, 0) != RNR_IO_OK ||
         send_short(s, RnrOp_ClearEStop, 0) != RNR_IO_OK ||
         send_positions(s, st->live_steps) != RNR_IO_OK ||
-        send_configure(s) != RNR_IO_OK)
+        reconfigure(s) != RNR_IO_OK)
         return false;
     s->arm_seq = s->seq;
     s->armed = true;
@@ -490,7 +505,7 @@ static bool select_probe_input (rnr_sink_t *s)
              want.active_low ? " (active low)" : "", change ? ": controller configured for it" : "");
     if(change) {
         s->active_probe = want;
-        if(send_configure(s) != RNR_IO_OK) {
+        if(reconfigure(s) != RNR_IO_OK) {
             set_fault(s, "write failed", false);
             return false;
         }

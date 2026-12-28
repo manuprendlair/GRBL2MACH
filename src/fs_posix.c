@@ -94,7 +94,12 @@ FLASHMEM static vfs_file_t *fs_open (const char *filename, const char *mode)
 
     if(file) {
 
-        if((f = fopen((filename = get_path(filename)), mode))) {
+        // GRBL2MACH: always binary. In text mode Windows gives wrong positions for files with LF line
+        // ends, and a loop in a macro (ftell, then fseek) goes back to the wrong place.
+        char bmode[8];
+        snprintf(bmode, sizeof(bmode), "%s%s", mode, strchr(mode, 'b') ? "" : "b");
+
+        if((f = fopen((filename = get_path(filename)), bmode))) {
             struct stat st;
             if(stat(filename, &st) == 0)
                 file->size = st.st_size;

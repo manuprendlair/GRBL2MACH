@@ -1,0 +1,69 @@
+; P602.macro - GRBL2MACH tool changer: measure the tool that is in the spindle (G65 P602)
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; version 3 of the License. It is distributed WITHOUT ANY WARRANTY; see
+; <https://www.gnu.org/licenses/>.
+;
+; For a tool (or a 3D probe) fitted by hand: goes to the tool length sensor (G59.3), measures
+; and applies the length offset (G43.1), as tc.macro does after loading a tool. Settings from
+; P600.macro. The tool number is kept; when it is 0 the tool becomes T99, a tool without a
+; pocket, so that the next M6 asks to remove it by hand. No contact: ALARM:50 (M101).
+
+o100 if [#1600 NE 1]
+  G65 P600
+o100 endif
+o101 if [#1600 NE 1 OR #<_atc_nut_z> EQ 0]
+  (abort, Tool measure: P600.macro missing or _atc_nut_z not set)
+o101 endif
+o102 if [#5381 EQ 0 AND #5382 EQ 0]
+  (abort, Tool measure: position of the tool length sensor not set in G59.3)
+o102 endif
+
+#1601 = 0 ; a tool is there: the next change checks the spindle (see tc.macro)
+M5
+M9
+o120 if [#<_metric> EQ 1]
+  #<units> = 21
+o120 else
+  #<units> = 20
+o120 endif
+#<incremental> = #<_incremental>
+#<tool> = #<_current_tool>
+o130 if [#<tool> EQ 0]
+  #<tool> = 99
+o130 endif
+G21 G90 G49
+
+; lowest Z: the face of the nut, inside the Z soft limit ($132 less the pull-off $27)
+#<bottom> = [#<_atc_nut_z> - #<_atc_check_margin>]
+o140 if [#<bottom> LT [0.2 + PRM[27] - PRM[132]]]
+  #<bottom> = [0.2 + PRM[27] - PRM[132]]
+o140 endif
+
+G53 G0 Z[#<_atc_safe_z>]
+G65 P601 X[#5381] Y[#5382]
+G53 G0 Z[#<_atc_measure_start_z>]
+G91 G38.3 P1 Z[#<bottom> - #<_atc_measure_start_z>] F[#<_atc_seek_feed>]
+o150 if [#5070 NE 1]
+  G90
+  G53 G0 Z[#<_atc_safe_z>]
+  (print, Tool measure failed: the sensor touched nothing down to Z#<bottom>. No tool, or too short?)
+  M101
+o150 endif
+G0 Z[#<_atc_retract_dist>]
+G38.2 P1 Z[0 - #<_atc_retract_dist> - 1] F[#<_atc_set_feed>]
+G90
+; machine Z of the touch = work Z + offset of the work system it was probed in
+#<length> = [#5063 + #[5203 + 20 * #5220] - #<_atc_nut_z>]
+G53 G0 Z[#<_atc_safe_z>]
+M61 Q[#<tool>]
+#[1610 + #<tool>] = #<length>
+G43.1 Z[#<length>]
+
+G[#<units>]
+o200 if [#<incremental> EQ 1]
+  G91
+o200 endif
+(print, Tool #<tool> measured: length #<length>)
+M99

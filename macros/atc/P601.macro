@@ -1,0 +1,28 @@
+; P601.macro - GRBL2MACH tool changer: X Y move in machine coordinates, called by tc.macro
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; version 3 of the License. It is distributed WITHOUT ANY WARRANTY; see
+; <https://www.gnu.org/licenses/>.
+;
+; G65 P601 X.. Y..: same path as G53 G0 X.. Y.., at _atc_xy_speed % of its speed. The machine
+; must be at rest in X and Y (the start of the move is read from its position), in G21 G90.
+
+#<pct> = 100
+o10 if [EXISTS[#<_atc_xy_speed>]]
+  #<pct> = #<_atc_xy_speed>
+o10 endif
+#<dx> = ABS[#24 - #<_abs_x>]
+#<dy> = ABS[#25 - #<_abs_y>]
+; minutes the rapid move takes: the slower of the two axes
+#<time> = [#<dx> / PRM[110]]
+o20 if [[#<dy> / PRM[111]] GT #<time>]
+  #<time> = [#<dy> / PRM[111]]
+o20 endif
+o30 if [#<pct> GT 0 AND #<pct> LT 100 AND #<time> GT 0]
+  #<rate> = [SQRT[#<dx> * #<dx> + #<dy> * #<dy>] / #<time> * #<pct> / 100]
+  G53 G1 X[#24] Y[#25] F[#<rate>]
+o30 else
+  G53 G0 X[#24] Y[#25]
+o30 endif
+M99

@@ -415,6 +415,10 @@ static int fake_write (rnr_transport_t *t, const uint8_t b[RNR_OUT_BYTES])
             }
             f->probe_pin = b[13] & 0x0F;
             f->probe_low = (b[14] & 0x10) != 0;
+            // Worst case for the bridge: the board forgets the spindle speed and the outputs. Seen on
+            // the real machine as a spindle that stops when the probe is switched while it turns.
+            f->pwm = 0;
+            new_outputs = 0;
             break;
 
         case RnrOp_GcodeSlice:

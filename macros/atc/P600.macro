@@ -48,6 +48,9 @@
 ; Seconds to let the spindle reach its speed before going down (the nut is tightened
 ; by the spindle inertia when the torque limiter slips)
 #<_atc_load_spin_wait> = 1
+; Seconds in the pocket after the spindle is switched off, while its inertia ends the tightening
+; (used instead of the spin-down delay $539 when the tool is then checked or measured)
+#<_atc_load_stop_wait> = 1
 
 ; ******** COMMON ********
 ; The spindle starts turning this far above the nut entry / the thread contact
@@ -56,6 +59,8 @@
 #<_atc_feed> = 1000
 ; Z for every move over the rack and to the tool length sensor (0 = highest)
 #<_atc_safe_z> = 0
+; Speed of the X Y moves of the tool change, in % of the rapid speed ($110, $111)
+#<_atc_xy_speed> = 95
 
 ; ******** TORQUE LIMITER (tightening) ********
 ; 1 = tightening is a probing move that must end on the torque limiter switch
@@ -64,6 +69,13 @@
 #<_atc_limiter> = 1
 ; 1 = pause when the switch did not trip; 0 = only a message, the change goes on
 #<_atc_no_trip_pause> = 1
+
+; ******** RETRIES (with _atc_check = 1) ********
+; Tries again after a failed attempt; when the last one fails too: ALARM:50. 0 = no retry
+; Loading: no tool found in the spindle
+#<_atc_load_retries> = 2
+; Unloading: something still in the spindle
+#<_atc_unload_retries> = 0
 
 ; ******** CONFIRMATION ********
 ; 1 = pause (M0) after each unload and load so that the operator checks the spindle
