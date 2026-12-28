@@ -277,6 +277,11 @@ static bool wait_machine_idle (uint32_t timeout_ms)
     return false;
 }
 
+bool slicer_wait_machine_idle (uint32_t timeout_ms)
+{
+    return !sink || !sink->wait_idle || wait_machine_idle(timeout_ms);
+}
+
 // The core reads the home switches. At the end of a pull-off it checks at once that the switch
 // has released, as on a microcontroller where motion and switch are in sync. Here the machine still
 // has up to RNR_LEAD_MS of that motion to run, plus a status period before its inputs are known:

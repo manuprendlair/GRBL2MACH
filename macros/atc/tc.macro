@@ -13,6 +13,11 @@
 ;
 ; Settings: P600.macro. Pocket n holds tool n; tool 0 = empty spindle.
 ; Set $534=1 to see the (debug, ...) messages.
+;
+; Checks with the tool length sensor (at G59.3, probe P1), when _atc_check = 1: before
+; loading a tool (and after any unload) the spindle must be empty; after loading, a tool
+; must be there. A failed check stops everything with M101 (ALARM:50, a GRBL2MACH M-code).
+; Last measured lengths: #1611, #1612, ... (#[1610 + tool]), until the bridge restarts.
 
 ; ************ VALIDATION ************
 o100 if [#1600 NE 1]
@@ -21,6 +26,9 @@ o100 endif
 o105 if [#<_atc_entry_z> EQ 0 OR #<_atc_lock_z> EQ 0 OR #<_atc_thread_z> EQ 0]
   (abort, ATC heights not set in P600.macro: _atc_entry_z, _atc_lock_z and _atc_thread_z)
 o105 endif
+o106 if [#<_atc_check> EQ 1 AND #<_atc_nut_z> EQ 0]
+  (abort, ATC check on but _atc_nut_z not set in P600.macro)
+o106 endif
 
 #<old> = #<_current_tool>
 #<new> = #<_selected_tool>
@@ -81,6 +89,38 @@ o300 else
   o330 endif
 o300 endif
 
+; ************ SPINDLE EMPTY CHECK ************
+; Before loading a tool, and after any unload: the sensor must touch nothing above the bare
+; spindle nose (or, when Z cannot go that low, nothing down to the lowest Z).
+o500 if [#<_atc_check> EQ 1 AND [#<old> NE 0 OR [#<new> GT 0 AND #<new> LE #<_atc_pockets>]]]
+  o505 if [#<_atc_empty_z> NE 0]
+    #<bottom> = [#<_atc_empty_z> - #<_atc_check_margin>]
+  o505 else
+    #<bottom> = [#<_atc_nut_z> - #<_atc_check_margin>]
+  o505 endif
+  ; not below the Z travel ($132)
+  o506 if [#<bottom> LT [0.2 - PRM[132]]]
+    #<bottom> = [0.2 - PRM[132]]
+  o506 endif
+  G53 G0 Z[#<_atc_safe_z>]
+  G53 G0 X[#5381] Y[#5382]
+  G53 G0 Z[#<_atc_measure_start_z>]
+  G91 G38.3 P1 Z[#<bottom> - #<_atc_measure_start_z>] F[#<_atc_seek_feed>]
+  G90
+  #<hit> = #5070
+  ; machine Z of the touch = work Z + offset of the work system it was probed in
+  #<touch> = [#5063 + #[5203 + 20 * #5220]]
+  G53 G0 Z[#<_atc_safe_z>]
+  o510 if [#<hit> EQ 1 AND [#<_atc_empty_z> EQ 0 OR #<touch> GT [#<_atc_empty_z> + #<_atc_check_margin>]]]
+    (print, ATC check failed: something is still in the spindle, sensor touched at Z#<touch>)
+    M101
+  o510 elseif [#<hit> NE 1 AND #<_atc_empty_z> NE 0]
+    (print, ATC check failed: no answer from the tool length sensor down to Z#<bottom>)
+    M101
+  o510 endif
+  (debug, Spindle empty)
+o500 endif
+
 ; ************ LOAD ************
 o400 if [#<new> EQ 0]
   (debug, No tool to load)
@@ -128,25 +168,55 @@ o400 else
   o440 endif
 o400 endif
 
-M61 Q[#<new>]
-
-; ************ TOOL LENGTH ************
-o600 if [#<new> NE 0 AND #<_atc_measure> EQ 1]
+; ************ TOOL CHECK AND LENGTH ************
+; On the sensor axis: a tool must stick out below its nut. Its length (offset G43.1) is
+; measured from the face of the nut: touch Z - _atc_nut_z.
+o600 if [#<new> NE 0 AND [#<_atc_check> EQ 1 OR #<_atc_measure> EQ 1]]
   G49
   G53 G0 Z[#<_atc_safe_z>]
-  ; the tool length sensor is at the G59.3 position
   G53 G0 X[#5381] Y[#5382]
   G53 G0 Z[#<_atc_measure_start_z>]
-  G91 G38.2 Z[0 - #<_atc_seek_dist>] F[#<_atc_seek_feed>]
-  G0 Z[#<_atc_retract_dist>]
-  G38.2 Z[0 - #<_atc_retract_dist> - 1] F[#<_atc_set_feed>]
+  o605 if [#<_atc_check> EQ 1 AND #<_atc_empty_z> NE 0]
+    #<bottom> = [#<_atc_empty_z> - #<_atc_check_margin>]
+  o605 elseif [#<_atc_check> EQ 1]
+    #<bottom> = [#<_atc_nut_z> - #<_atc_check_margin>]
+  o605 else
+    #<bottom> = [#<_atc_measure_start_z> - #<_atc_seek_dist>]
+  o605 endif
+  o606 if [#<bottom> LT [0.2 - PRM[132]]]
+    #<bottom> = [0.2 - PRM[132]]
+  o606 endif
+  G91 G38.3 P1 Z[#<bottom> - #<_atc_measure_start_z>] F[#<_atc_seek_feed>]
   G90
-  ; machine Z of the touch = work Z + offset of the active work system + G92 offset
-  #<touch> = [#5063 + #[5203 + 20 * #5220] + #5213]
+  #<hit> = #5070
+  #<touch> = [#5063 + #[5203 + 20 * #5220]]
+  o610 if [#<hit> NE 1 OR [#<_atc_check> EQ 1 AND #<touch> LE [#<_atc_nut_z> + #<_atc_check_margin>]]]
+    G53 G0 Z[#<_atc_safe_z>]
+    M61 Q0
+    (print, ATC check failed: no tool in the spindle after loading tool #<new>)
+    M101
+  o610 endif
+  o620 if [#<_atc_measure> EQ 1]
+    G91 G0 Z[#<_atc_retract_dist>]
+    G38.2 P1 Z[0 - #<_atc_retract_dist> - 1] F[#<_atc_set_feed>]
+    G90
+    #<touch> = [#5063 + #[5203 + 20 * #5220]]
+  o620 endif
   G53 G0 Z[#<_atc_safe_z>]
-  G43.1 Z[#<touch>]
-  (print, Tool #<new> measured: length offset #<touch>)
+  M61 Q[#<new>]
+  o630 if [#<_atc_measure> EQ 1]
+    #<length> = [#<touch> - #<_atc_nut_z>]
+    #<last> = #[1610 + #<new>]
+    o640 if [#<_atc_length_tol> GT 0 AND #<last> NE 0 AND ABS[#<length> - #<last>] GT #<_atc_length_tol>]
+      (print, ATC check failed: tool #<new> measures #<length>, #<last> last time: badly screwed nut or slipped cutter? If the cutter was changed, set parameter 1610 + tool number to 0)
+      M101
+    o640 endif
+    #[1610 + #<new>] = #<length>
+    G43.1 Z[#<length>]
+    (print, Tool #<new> measured: length #<length>)
+  o630 endif
 o600 endif
+M61 Q[#<new>]
 
 ; ************ TEARDOWN ************
 G[#<units>]

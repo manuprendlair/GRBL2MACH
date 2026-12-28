@@ -87,6 +87,7 @@ add_executable(grbl2mach
     src/serial.c
     src/grbl_interface.c
 	src/fs_posix.c
+    src/mcode_alarm.c
     src/slicer.c
     src/mach3.c
     src/irq_lock.c
@@ -105,7 +106,7 @@ if (WIN32)
     configure_file(${CMAKE_CURRENT_LIST_DIR}/src/grbl2mach.rc.in ${CMAKE_CURRENT_BINARY_DIR}/grbl2mach.rc @ONLY)
     target_sources(grbl2mach PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/grbl2mach.rc src/gui_win.c)
     # GRBL2MACH: status window
-    target_link_libraries(grbl2mach PRIVATE comctl32 comdlg32 uxtheme)
+    target_link_libraries(grbl2mach PRIVATE comctl32 comdlg32 uxtheme winhttp)
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/grbl2mach.rc PROPERTIES
         OBJECT_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/packaging/grbl2mach.ico;${CMAKE_CURRENT_LIST_DIR}/src/grbl2mach.manifest")
 endif(WIN32)

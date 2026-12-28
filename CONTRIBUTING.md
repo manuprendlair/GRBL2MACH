@@ -60,8 +60,9 @@ node tests\mach3_editor_test.js
 - Work on branch `grbl2mach`. `master` is only fast-forwarded to a validated step, so that a clone always gets a tested
   version.
 - Never commit the vendor's `RnRMotion*.dll` or a user's `MACH3.xml` (it holds their file paths).
-- On a release, update the version in `CMakeLists.txt` and the download link in `README.md`, then rebuild the installer into
-  `release/`.
+- On a release, update the version in `CMakeLists.txt`, rebuild the installer into `release/`, tag the commit and create
+  a GitHub release with the installer attached as `GRBL2MACH-setup.exe` (no version in the name: the README links to
+  `releases/latest/download/GRBL2MACH-setup.exe`, and the release counts the downloads).
 - Say plainly what was validated on the fake controller only and what ran on the real board.
 
 ## Testing on a real machine

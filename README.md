@@ -1,5 +1,9 @@
 # GRBL2MACH
 
+**[⬇ Download GRBL2MACH for Windows: GRBL2MACH-setup.exe](https://github.com/manuprendlair/GRBL2MACH/releases/latest/download/GRBL2MACH-setup.exe)**
+(latest release, installer, nothing to compile; see [Install on Windows](#install-on-windows-nothing-to-compile);
+[release notes](https://github.com/manuprendlair/GRBL2MACH/releases/latest))
+
 Drive Mach3-era Chinese USB motion controllers (the "RNR Eco Motion 2.0" family, including the red
 4-axis Bitsensor boards) from **gSender** or any other GRBL-compatible sender.
 
@@ -27,8 +31,9 @@ GRBL2MACH replaces the simulated hardware with the USB controller.
 
 ## Install on Windows (nothing to compile)
 
-**[Download the installer: GRBL2MACH-0.1.7-setup.exe](https://github.com/manuprendlair/GRBL2MACH/raw/master/release/GRBL2MACH-0.1.7-setup.exe)**
-(the [release](release) folder holds it).
+**[Download the installer: GRBL2MACH-setup.exe](https://github.com/manuprendlair/GRBL2MACH/releases/latest/download/GRBL2MACH-setup.exe)**
+(latest [release](https://github.com/manuprendlair/GRBL2MACH/releases/latest); earlier versions are on the
+[releases](https://github.com/manuprendlair/GRBL2MACH/releases) page).
 
 You need: Windows 10 or 11 (64-bit), a board with the USB IDs given under
 [Target hardware](#target-hardware), your Mach3 profile (the `.xml` file in your Mach3 folder, for
@@ -88,6 +93,10 @@ Started from its icon or by a double-click, the bridge shows a small window inst
   `logs\grbl2mach-<date>-<time>.log` next to the program; the last 10 are kept.
 - Theme: as Windows, light or dark, from the window menu (right-click the title bar). **About** gives
   the version and the link to this repository.
+- **Update available**: a few seconds after the start, the bridge asks GitHub for the latest release
+  (one request; it sends nothing but the program name and version). When a newer version exists, a
+  button in the top right corner opens its download page. Turn it off with *Check for updates at
+  start* in the window menu. The console mode never checks.
 
 If the board is not plugged in at start, the window waits for it. Only one bridge window can be open.
 To use the console as before, start the *GRBL2MACH (console)* shortcut, start `grbl2mach.exe` from a
@@ -474,6 +483,12 @@ no longer checked against the travel: gSender's probe retraction can then drive 
 A new installation sets both (see [Moving to another PC](#moving-to-another-pc)); on an older one,
 enter `$22` with bit 2 (+4) first, then `$676` with bit 0 cleared (`$22` resets that bit).
 
+Changing a travel (`$130`-`$133`) after homing: grblHAL itself then forgets that the axis is homed,
+without a word, and stops limiting it (reported to grblHAL:
+[core#1088](https://github.com/grblHAL/core/issues/1088)). The bridge keeps the axis homed and
+applies the new travel at once when its coordinates do not depend on the travel (`$22` bit 3, or
+homing in the positive direction); otherwise it raises ALARM:11 (homing required).
+
 Hard limits (`$21=1`): a home or limit switch that starts being pressed outside a homing cycle
 resets grblHAL with ALARM:1, which stops the board at once. The switches are read from the board's
 status reports, a few milliseconds late. After the alarm, `$X` then move away from the switch.
@@ -600,6 +615,18 @@ After an error (for example `error:39` for a macro file that does not exist), gr
 G-code lines with the same error until a `$` command (`$G`, which gSender sends all the time) or a
 reset clears it: a streamed program stops at its first error.
 
+A check in a macro that must stop everything uses `M101` (a GRBL2MACH M-code): once the moves before
+it are done on the machine, the bridge resets the core as a hard limit does (program stopped, spindle
+and coolant off) and raises **ALARM:50**, which needs a reset and `$X`. An error, or `(abort, ...)`,
+only stops the macro, and a sender may let the program go on. Print the reason just before:
+
+```
+o200 if [#5070 EQ 1]
+  (print, ATC: a tool is still in the spindle after unloading it)
+  M101
+o200 endif
+```
+
 ### Tool change (`tc.macro`)
 
 When `SD\tc.macro` exists at launch, grblHAL hands every `M6` over to it: the macro does the whole
@@ -616,8 +643,34 @@ adding or removing `tc.macro`.
 - Moves in a tool change macro are usually written in machine coordinates (`G53 G0 X.. Y..`), so that
   they do not depend on the work offset.
 
+#### Screw-on collet nut changer (`macros\atc`)
+
+`macros\atc\tc.macro` and `P600.macro` drive a changer of the "rapid change" kind: each tool
+waits in a rack pocket in its collet nut, and the spindle screws the nut on (M3) or off (M4) over
+the pocket. Copy both files to `SD`, fill in `P600.macro` (machine coordinates), run `G65 P600`
+(or set the startup block `$N0=G65P600`), and set `$675=1` so that `M6 T0` also runs the macro.
+
+- Rack: X/Y of the first and last pockets and the number of pockets; pocket n holds tool n.
+- Unloading: the spindle turns in reverse, goes down into the pocket, and rises still turning.
+- Loading: the spindle turns forward and screws the nut on with a probing move that stops on the
+  torque limiter switch (wired with the 3D probe), at most `_atc_load_travel` deep.
+- Checks (`_atc_check = 1`), on the tool length sensor at G59.3: before going to the rack for a tool
+  (and after any unload), the sensor must touch nothing above the bare spindle nose; after loading,
+  a tool must stick out below its nut. A failed check stops everything with `M101` (ALARM:50), so that
+  the spindle never goes to pick a tool while the previous one is still on it.
+- Length (`_atc_measure = 1`): measured from the face of the nut and applied with `G43.1`; with
+  `_atc_length_tol`, a tool that differs from its last measurement (badly screwed nut, slipped cutter)
+  raises ALARM:50 too. The last lengths are kept until the bridge restarts.
+
+The sensor plate must be wider than the hole of a collet nut and than the bore of the spindle nose:
+otherwise a bare spindle, or a nut without cutter, is not touched where expected. When Z cannot go
+down to the sensor with a bare spindle, set `_atc_empty_z = 0` and take `_atc_nut_z` as the touch Z
+of a tool minus the length of its cutter below the nut (caliper); the checks then stop at the lowest
+Z (`$132`), and a tool sticking out less than that below its nut is not seen.
+
 Status: files, `G65` macros and `tc.macro` are checked on the fake controller
-(`tests\run_fake_board.ps1 -Scenario sd`); not yet with a real tool changer.
+(`tests\run_fake_board.ps1 -Scenario sd` and `-Scenario atc`). The changer cycle (screwing on and off)
+ran on a 1-pocket prototype; the checks and the length measurement not yet.
 
 ## Tests
 

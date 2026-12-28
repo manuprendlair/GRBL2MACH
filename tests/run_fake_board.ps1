@@ -452,6 +452,35 @@ function Test-HardLimits {
     Check ($r.Stats.rejected -eq 0 -and $r.Stats.seq_errors -eq 0) "no rejected slice, no sequence error"
 }
 
+function Test-TravelChange {
+    "=== home: max travel changed after homing: the axis stays homed and soft limits follow the new travel"
+    $dir = Join-Path $OutDir "travel"; $log = Join-Path $dir "fake.log"
+    $s = Start-Sim "-f `"$log`" --rnr-in xhome=3low,yhome=3low,zhome=3low" $dir ($Port + 49) @{ GRBL2MACH_FAKE_HOME = "2000,1500,1000,99999999" }
+    $jogEnd = {
+        Invoke-Line $s '$J=G21 G91 X-500 F3000' | Out-Null
+        Start-Sleep -Milliseconds 300
+        Get-MPos (Wait-State $s "Idle" 30000)
+    }
+    try {
+        foreach ($l in '$22=9', '$23=0', '$44=4', '$45=1', '$46=2', '$24=50', '$25=600', '$27=0.5', '$21=0', '$20=1', '$40=1',
+                       '$130=200', '$131=200', '$132=200') { Invoke-Line $s $l | Out-Null }
+        # origin where homing ends ($22 bit 3)
+        Invoke-Line $s '$22=9' | Out-Null
+        Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+        Invoke-Line $s '$130=50' | Out-Null
+        $h1 = Wait-State $s "Idle"; $x1 = & $jogEnd
+        # origin not moved by homing, positive homing direction: coordinates do not depend on the travel
+        Invoke-Line $s '$22=1' | Out-Null
+        Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+        Invoke-Line $s '$130=60' | Out-Null
+        $h2 = Wait-State $s "Idle"; $x2 = & $jogEnd
+    } finally { Stop-Sim $s }
+    $err = Get-Content (Join-Path $dir "sim_stderr.txt") -Raw
+    Check ($err -match "max travel of X changed after homing: still homed" -and $h1 -notmatch "Alarm") "origin at the end of homing: X still homed after `$130=50"
+    Check ([math]::Abs($x1[0] + 50) -lt 0.01) "jog clipped to the new travel (X $($x1[0]), expected -50)"
+    Check ([math]::Abs($x2[0] + 60) -lt 0.01 -and $h2 -notmatch "Alarm") "positive homing, origin not moved: still homed, jog clipped to the new travel (X $($x2[0]), expected -60)"
+}
+
 function Test-TwoProbes {
     "=== probe: main probe on IN2 (contact at Z = -500 steps), toolsetter on IN5 (`$450=5, contact at Z = -300 steps)"
     $dir = Join-Path $OutDir "two_probes"; $log = Join-Path $dir "fake.log"
@@ -1093,6 +1122,8 @@ function Test-SdCard {
     Set-Content (Join-Path $sd "P100.macro") "G91 G1 X[#7] F600`nG90`nM99" -Encoding ascii
     Set-Content (Join-Path $sd "P101.macro") "#100=[#1*2]`nG91 G1 X[#100/10] F600`nM99" -Encoding ascii
     Set-Content (Join-Path $sd "tc.macro") "G91 G1 Y1 F600`nM61 Q#<_selected_tool>`nM99" -Encoding ascii
+    # M101 after a move: the move ends, then the alarm stops the macro before its second move
+    Set-Content (Join-Path $sd "P102.macro") "M3 S1000`nG91 G1 X5 F600`n(print, check failed)`nM101`nG1 X5`nM99" -Encoding ascii
     $s = Start-Sim "-f `"$log`" -d `"$sd`"" $dir ($Port + 46)
     try {
         Invoke-Line $s '$X' | Out-Null
@@ -1108,6 +1139,19 @@ function Test-SdCard {
         Invoke-GCode $s "T2 M6;G4 P0"
         $p4 = Get-MPos (Wait-State $s "Idle")
         $tool = Invoke-Line $s '$G'
+        # M101: alarm raised by a macro
+        Invoke-Line $s '$C' | Out-Null
+        $check = Invoke-Line $s "M101"; Start-Sleep -Milliseconds 300; $check += Read-Sim $s
+        Invoke-Line $s '$C' | Out-Null; Start-Sleep -Milliseconds 500; Read-Sim $s | Out-Null
+        Invoke-Line $s '$X' | Out-Null
+        $p5 = Get-MPos (Wait-State $s "Idle")
+        Send-Sim $s "G65 P102`n"
+        $alarm = ""; for ($i = 0; $i -lt 100 -and $alarm -notmatch "ALARM:50"; $i++) { Start-Sleep -Milliseconds 100; $alarm += Read-Sim $s }
+        $p6 = Get-MPos (Wait-State $s "Alarm" 10000)
+        $refused = Invoke-Line $s "G91 G1 X1 F600"
+        $unlock = Invoke-Line $s '$X'; $idle = Wait-State $s "Idle" 5000
+        $after = Invoke-Line $s '$G'
+        $desc = Invoke-Line $s '$EA'
     } finally { Stop-Sim $s }
     Check ($info -match "ATC=1") "`$I reports ATC=1 when tc.macro is on the card"
     Check ($list -match "prog\.nc" -and $list -match "tc\.macro") "`$F lists the card's files"
@@ -1116,6 +1160,12 @@ function Test-SdCard {
     Check ($p3[0] -eq 4) "G65 P101 A5 ran P101.macro with an expression on its argument (X=$($p3[0]))"
     Check ($p4[1] -eq 1) "T2 M6 ran tc.macro (Y=$($p4[1]))"
     Check ($tool -match "T2") "tool 2 in the spindle after the change ($(($tool -split "`n")[0].Trim()))"
+    Check ($check -notmatch "ALARM") "M101 does nothing in check mode (`$C)"
+    Check ($alarm -match "check failed" -and $alarm -match "ALARM:50") "M101 in a macro: message, then ALARM:50"
+    Check ($p6[0] -eq $p5[0] + 5) "the move before M101 completed, the one after it did not run (X $($p5[0]) -> $($p6[0]))"
+    Check ($refused -match "error:") "G-code refused while in alarm"
+    Check ($unlock -match "ok" -and $idle -match "<Idle\|" -and $after -match " M5 ") "`$X clears the alarm, spindle off (M5)"
+    Check ($desc -match "50.*M101") "`$EA describes ALARM:50"
 }
 
 function Test-Atc {
@@ -1166,13 +1216,84 @@ function Test-Atc {
     Check ($r.Stats.rejected -eq 0 -and $r.Stats.seq_errors -eq 0) "no rejected slice, no sequence error"
 }
 
+function Test-AtcCheck {
+    "--- atc: spindle checks and tool length on the toolsetter (G59.3), failed checks raise ALARM:50 (M101)"
+    $dir = Join-Path $OutDir "atc_check"; $log = Join-Path $dir "fake.log"; $sd = Join-Path $dir "SD"
+    Remove-Item $sd -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $sd | Out-Null
+    Copy-Item (Join-Path $PSScriptRoot "..\macros\atc\*.macro") $sd
+    # toolsetter (IN5) touches at Z -40 mm whatever is in the spindle: the checks are steered by the
+    # heights given to the macro. The 3D probe (limiter) at Z -60 mm never trips.
+    $fakeEnv = @{ GRBL2MACH_FAKE_PROBE_Z = "-15000"; GRBL2MACH_FAKE_PROBE_PIN = "2"; GRBL2MACH_FAKE_TOOLSETTER = "5,-10000" }
+    $s = Start-Sim "-f `"$log`" -d `"$sd`" --rnr-in probe=2" $dir ($Port + 48) $fakeEnv
+    $base = "#<_atc_pockets>=2;#<_atc_p1_x>=10;#<_atc_p1_y>=20;#<_atc_pn_x>=30;#<_atc_pn_y>=40;" +
+            "#<_atc_entry_z>=-15;#<_atc_lock_z>=-25;#<_atc_thread_z>=-20;#<_atc_load_travel>=3;#<_atc_spin_above>=5;#<_atc_safe_z>=-2;" +
+            "#<_atc_load_spin_wait>=0;#<_atc_unload_spin_wait>=0;#<_atc_feed>=2000;#<_atc_no_trip_pause>=0;" +
+            "#<_atc_check>=1;#<_atc_measure>=1;#<_atc_length_tol>=0.5;#<_atc_seek_feed>=2000;#<_atc_set_feed>=200"
+    # sends a tool change that must end in ALARM:50, returns its messages, then reset and unlock
+    $alarm = {
+        param($line)
+        Send-Sim $s "$line`n"
+        $out = ""; for ($i = 0; $i -lt 200 -and $out -notmatch "ALARM:"; $i++) { Start-Sleep -Milliseconds 100; $out += Read-Sim $s }
+        Wait-State $s "Alarm" 5000 | Out-Null
+        Send-Sim $s ([string][char]0x18); Start-Sleep -Milliseconds 500; $out += Read-Sim $s
+        Invoke-Line $s '$X' | Out-Null
+        $out
+    }
+    $msgs = ""
+    try {
+        Invoke-Line $s '$X' | Out-Null
+        Invoke-GCode $s '$452=0;$450=5;G10 L2 P9 X50 Y50 Z0'
+        Invoke-GCode $s "G65 P600;$base"
+        # tool 1 loaded: spindle empty before (bare nose at -40), tool found 10 mm below the nut face (-50)
+        Invoke-GCode $s "#<_atc_empty_z>=-40;#<_atc_nut_z>=-50"
+        $msgs += Invoke-Line $s "T1 M6"; $msgs += Invoke-Line $s "G4 P0"
+        $ok1 = Invoke-Line $s '$G'; $len1 = Invoke-Line $s "(print, last length #1611)"
+        # same tool measured 2 mm longer: slipped cutter or badly screwed nut
+        Invoke-GCode $s "M61 Q0;#<_atc_nut_z>=-52"
+        $slip = & $alarm "T1 M6"
+        $slipTool = Invoke-Line $s '$G'
+        # tool 1 in the spindle, change to 2: the sensor touches 10 mm above the bare nose
+        Invoke-GCode $s "G65 P600;$base;#<_atc_empty_z>=-50;#<_atc_nut_z>=-50;M61 Q1"
+        $still = & $alarm "T2 M6"
+        $stillTool = Invoke-Line $s '$G'
+        # bare nose expected at -30: the sensor (at -40) never answers
+        Invoke-GCode $s "G65 P600;$base;#<_atc_empty_z>=-30;#<_atc_nut_z>=-20;M61 Q1"
+        $dead = & $alarm "T2 M6"
+        # tool 2 not taken: the sensor touches at the height of the bare nut
+        Invoke-GCode $s "G65 P600;$base;#<_atc_empty_z>=-40;#<_atc_nut_z>=-40.5;M61 Q0"
+        $none = & $alarm "T2 M6"
+        $noneTool = Invoke-Line $s '$G'
+        # Z travel shorter than the sensor height (30 mm, sensor at -40), nut face far below it:
+        # the checks stop at the lowest Z instead of failing on the soft limit; the spindle-empty
+        # check passes, the load check sees no tool
+        Invoke-GCode $s '$132=30'
+        Invoke-GCode $s "G65 P600;$base;#<_atc_empty_z>=0;#<_atc_nut_z>=-5000;M61 Q0"
+        $low = & $alarm "T1 M6"
+        Invoke-GCode $s '$132=200'
+    } finally { Stop-Sim $s }
+    $r = Read-FakeLog $log
+    "  messages: " + ((($msgs -split "`n") | Where-Object { $_ -match "MSG|error" } | ForEach-Object { $_.Trim() }) -join " | ")
+    Check ($msgs -notmatch "error:|ALARM" -and $ok1 -match " T1 " -and $msgs -match "length 10\.000") "tool 1 loaded: spindle empty before, tool found and measured 10 mm below its nut"
+    Check ($ok1 -match "G43\.1") "length offset active (G43.1)"
+    Check ($len1 -match "last length 10\.000") "length remembered in #1611 ($(([regex]::Match($len1, 'last length [-0-9.]+')).Value))"
+    Check ($slip -match "measures 12\.000, 10\.000 last time" -and $slip -match "ALARM:50") "tool 2 mm longer than last time: ALARM:50"
+    Check ($still -match "still in the spindle" -and $still -match "ALARM:50") "tool still in the spindle after unload: ALARM:50 before going to the rack"
+    Check ($stillTool -match " T1 ") "tool number unchanged after that alarm (T1)"
+    Check ($dead -match "no answer from the tool length sensor" -and $dead -match "ALARM:50") "sensor not answering: ALARM:50"
+    Check ($none -match "no tool in the spindle after loading tool 2" -and $none -match "ALARM:50") "tool not taken: ALARM:50"
+    Check ($noneTool -match " T0 ") "tool number 0 after a failed load"
+    Check ($low -notmatch "error:" -and $low -notmatch "still in the spindle" -and $low -match "no tool in the spindle after loading tool 1") "sensor below the Z travel: checks bounded by `$132 (no soft limit error), nothing reached: no tool"
+    Check ($r.Stats.rejected -eq 0 -and $r.Stats.seq_errors -eq 0) "no rejected slice, no sequence error"
+}
+
 if ($Scenario -in "motion", "all") { Test-Motion }
 if ($Scenario -in "watchdog", "all") { Test-Watchdog }
 if ($Scenario -in "reset", "all") { Test-Reset }
 if ($Scenario -in "estop", "all") { Test-EStop $false; Test-EStop $true; Test-EStopAtStart }
 if ($Scenario -in "outputs", "all") { Test-Outputs; Test-SpindleDirection; Test-AuxOutputs; Test-PwmRange }
 if ($Scenario -in "pins", "all") { Test-Pins }
-if ($Scenario -in "home", "all") { Test-Home; Test-HardLimits }
+if ($Scenario -in "home", "all") { Test-Home; Test-HardLimits; Test-TravelChange }
 if ($Scenario -in "probe", "all") { Test-Probe; Test-TwoProbes }
 if ($Scenario -in "mach3", "all") { Test-Mach3 }
 if ($Scenario -in "pace", "all") { Test-Pace }
@@ -1186,7 +1307,7 @@ if ($Scenario -in "stall", "all") { Test-CoreStall $false; Test-CoreStall $true 
 if ($Scenario -in "dwell", "all") { Test-Dwell }
 if ($Scenario -in "sync", "all") { Test-Sync }
 if ($Scenario -in "sd", "all") { Test-SdCard }
-if ($Scenario -in "atc", "all") { Test-Atc }
+if ($Scenario -in "atc", "all") { Test-Atc; Test-AtcCheck }
 if ($Scenario -eq "long") { Test-Long }     # 6 minutes: not part of "all"
 
 if ($script:failures -eq 0) { "RESULT: PASS"; exit 0 } else { "RESULT: FAIL ($script:failures)"; exit 1 }

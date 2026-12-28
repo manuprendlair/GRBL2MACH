@@ -6,6 +6,10 @@
   Threads: the window has its own thread (lowest priority: it must never slow the bridge
   down), and a reader thread drains the pipe that replaces stdout and stderr. The reader never
   waits for the window: a program line blocked on a full pipe would freeze the core.
+
+  Update notice: at start, a thread of its own asks GitHub for the latest release (one HTTPS
+  request, nothing sent but the program name and version). A newer version shows a button in
+  the header that opens the release page. Off from the window menu ("Check for updates").
 */
 
 #ifndef _WIN32_WINNT
@@ -16,6 +20,7 @@
 #include <uxtheme.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <winhttp.h>
 #include <io.h>
 #include <fcntl.h>
 #include <math.h>
@@ -48,8 +53,9 @@
 
 #define WM_APP_LOG      (WM_APP + 1)
 #define WM_APP_TRAY     (WM_APP + 2)
+#define WM_APP_UPDATE   (WM_APP + 3)
 
-enum { ID_LIST = 100, ID_RECONNECT, ID_PROFILE, ID_EDIT, ID_LOG, ID_CLEAR, ID_ALL, ID_ABOUT };
+enum { ID_LIST = 100, ID_RECONNECT, ID_PROFILE, ID_EDIT, ID_LOG, ID_CLEAR, ID_ALL, ID_ABOUT, ID_UPDATE };
 enum { Led_Grey, Led_Green, Led_Orange, Led_Red, Led_Count };
 typedef enum { Lvl_Info, Lvl_Warning, Lvl_Problem } level_t;
 
@@ -81,11 +87,15 @@ static const palette_t *pal = &light_palette;
 enum { Theme_Auto, Theme_Light, Theme_Dark };
 #define SETTINGS_KEY    "Software\\GRBL2MACH"
 #define REPO_URL        L"https://github.com/manuprendlair/GRBL2MACH"
+#define RELEASE_URL     REPO_URL L"/releases/latest"
+#define RELEASE_HOST    L"api.github.com"
+#define RELEASE_API     L"/repos/manuprendlair/GRBL2MACH/releases/latest"
 // Window menu (system menu) commands: below 0xF000, low 4 bits clear
 #define SYS_THEME_AUTO  0x0110
 #define SYS_THEME_LIGHT 0x0120
 #define SYS_THEME_DARK  0x0130
 #define SYS_ABOUT       0x0140
+#define SYS_UPDATES     0x0150
 
 typedef struct {
     char time[16];
@@ -122,12 +132,13 @@ static char last_problem[300];
 static char last_run[160];
 static bool last_run_bad;
 static volatile DWORD reconnect_asked_at;
+static char update_version[32];    // newer release found on GitHub, empty if none
 
 static char log_path[MAX_PATH];
 static FILE *log_file;
 
 static HANDLE window_thread, window_ready;
-static HWND hwnd, list, btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all;
+static HWND hwnd, list, btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, btn_update;
 static HFONT font_title, font_text, font_bold;
 static int dpi = 96;
 static view_t shown;
@@ -203,7 +214,7 @@ static const char *const problem_marks[] = {
 };
 static const char *const warning_marks[] = {
     "WARNING", "e-stop", "client gone", "not at rest in time", "reconnect", "found again", "reachable again",
-    "home the machine", "stale", "still engaged", "NOT written", "changed on disk", "Waiting for the RNR", NULL
+    "home the machine", "stale", "still engaged", "NOT written", "changed on disk", "Waiting for the RNR", "M101:", NULL
 };
 
 static bool has_mark (const char *line, const char *const marks[])
@@ -389,6 +400,7 @@ static const char *alarm_text (uint32_t code)
         case 11: return "homing required";
         case 12: return "limit switch engaged";
         case 17: return "controller link lost or controller fault";
+        case 50: return "stopped by a macro check (M101)";
         default: return "";
     }
 }
@@ -613,6 +625,7 @@ static void fill (HDC dc, int x, int y, int w, int h, COLORREF col)
 #define FOOTER_H    56
 #define MARGIN      20
 #define LABEL_W     96
+#define UPDATE_W    190
 
 static void paint (HDC dc, int w, int h)
 {
@@ -630,8 +643,9 @@ static void paint (HDC dc, int w, int h)
     SelectObject(mem, old);
     DeleteObject(bmp);
     DeleteDC(mem);
-    draw_text(dc, font_title, COL_TEXT, v->title, tx, S(14), w - tx - S(MARGIN), S(30), DT_END_ELLIPSIS);
-    draw_text(dc, font_text, v->led == Led_Red ? COL_RED : COL_MUTED, v->detail, tx, S(44), w - tx - S(MARGIN), S(22), DT_END_ELLIPSIS);
+    int tw = w - tx - S(MARGIN) - (IsWindowVisible(btn_update) ? S(UPDATE_W + 12) : 0);
+    draw_text(dc, font_title, COL_TEXT, v->title, tx, S(14), tw, S(30), DT_END_ELLIPSIS);
+    draw_text(dc, font_text, v->led == Led_Red ? COL_RED : COL_MUTED, v->detail, tx, S(44), tw, S(22), DT_END_ELLIPSIS);
     fill(dc, 0, S(HEADER_H), w, 1, COL_LINE);
 
     // Rows
@@ -671,6 +685,7 @@ static void layout (int w, int h)
         x += S(widths[i]) + S(8);
     }
     MoveWindow(btn_about, w - S(MARGIN) - S(80), by, S(80), bh, TRUE);
+    MoveWindow(btn_update, w - S(MARGIN) - S(UPDATE_W), (S(HEADER_H) - bh) / 2, S(UPDATE_W), bh, TRUE);
     MoveWindow(btn_clear, w - S(MARGIN) - S(80), S(SECTION_Y), S(80), S(26), TRUE);
     MoveWindow(chk_all, w - S(MARGIN) - S(80) - S(8) - S(120), S(SECTION_Y), S(120), S(26), TRUE);
     int lh = h - S(FOOTER_H) - S(LIST_Y);
@@ -983,7 +998,7 @@ static void draw_button (const DRAWITEMSTRUCT *di)
     RECT r = di->rcItem;
     bool down = di->itemState & ODS_SELECTED, disabled = di->itemState & ODS_DISABLED;
     bool focus = (di->itemState & ODS_FOCUS) && !(di->itemState & ODS_NOFOCUSRECT);
-    bool on = di->CtlID == ID_ALL && list_all;
+    bool on = (di->CtlID == ID_ALL && list_all) || di->CtlID == ID_UPDATE;
     char text[64];
 
     FillRect(dc, &r, bg_brush);
@@ -1042,6 +1057,138 @@ static void on_about (void)
         .pszMainInstruction = title, .pszContent = content, .pfCallback = about_callback
     };
     task_dialog(&tc, NULL, NULL, NULL);
+}
+
+/* --- Update notice ----------------------------------------------------------------------------- */
+
+static bool read_update_check (void)
+{
+    DWORD v = 1, size = sizeof(v);
+
+    RegGetValueA(HKEY_CURRENT_USER, SETTINGS_KEY, "UpdateCheck", RRF_RT_REG_DWORD, NULL, &v, &size);
+
+    return v != 0;
+}
+
+// "v1.2.3" or "1.2.3" -> comparable number; 0 if not a version
+static unsigned long version_number (const char *s)
+{
+    unsigned a = 0, b = 0, c = 0;
+
+    if(*s == 'v' || *s == 'V')
+        s++;
+    if(sscanf(s, "%u.%u.%u", &a, &b, &c) < 2 || a > 999 || b > 999 || c > 999)
+        return 0;
+
+    return (a * 1000ul + b) * 1000ul + c;
+}
+
+// GET RELEASE_API; true with the release tag. Short timeouts: no network is a normal case.
+static bool latest_release_tag (char *tag, size_t size, char *why, size_t why_size)
+{
+    wchar_t agent[48];
+    HINTERNET ses = NULL, con = NULL, req = NULL;
+    char *body = NULL;
+    DWORD len = 0, status = 0, ssize = sizeof(status);
+    bool ok = false;
+
+    copy_str(why, why_size, "no answer");
+    _snwprintf(agent, 47, L"GRBL2MACH/%hs", GRBL2MACH_VERSION);
+    agent[47] = 0;
+    if(!(ses = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)))
+        ses = WinHttpOpen(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if(!ses)
+        goto done;
+    WinHttpSetTimeouts(ses, 5000, 5000, 5000, 10000);
+    if(!(con = WinHttpConnect(ses, RELEASE_HOST, INTERNET_DEFAULT_HTTPS_PORT, 0)) ||
+       !(req = WinHttpOpenRequest(con, L"GET", RELEASE_API, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) ||
+       !WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+       !WinHttpReceiveResponse(req, NULL)) {
+        snprintf(why, why_size, "no connection (error %lu)", GetLastError());
+        goto done;
+    }
+    WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &ssize, WINHTTP_NO_HEADER_INDEX);
+    if(status != 200) {
+        snprintf(why, why_size, "HTTP %lu", status);
+        goto done;
+    }
+    if(!(body = malloc(65536)))
+        goto done;
+    for(DWORD n = 0; len < 65535 && WinHttpReadData(req, body + len, 65535 - len, &n) && n; len += n);
+    body[len] = 0;
+
+    // "tag_name": "v0.1.8"
+    char *p = strstr(body, "\"tag_name\"");
+    if(p && (p = strchr(p + 10, ':')) && (p = strchr(p, '"'))) {
+        char *q = strchr(++p, '"');
+        if(q && (size_t)(q - p) < size) {
+            memcpy(tag, p, (size_t)(q - p));
+            tag[q - p] = 0;
+            ok = true;
+        }
+    }
+    if(!ok)
+        copy_str(why, why_size, "no release tag in the answer");
+
+done:
+    free(body);
+    if(req)
+        WinHttpCloseHandle(req);
+    if(con)
+        WinHttpCloseHandle(con);
+    if(ses)
+        WinHttpCloseHandle(ses);
+
+    return ok;
+}
+
+static DWORD WINAPI update_main (LPVOID arg)
+{
+    char tag[32], why[80];
+
+    (void)arg;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    Sleep(5000);    // after the start: controller and port first
+
+    if(!latest_release_tag(tag, sizeof(tag), why, sizeof(why))) {
+        printf("[update] could not check for a newer version: %s\n", why);
+        fflush(stdout);
+        return 0;
+    }
+    // test hook: GRBL2MACH_UPDATE_AS=<version> compares as if this were that version
+    const char *latest = (*tag == 'v' || *tag == 'V') ? tag + 1 : tag, *as = getenv("GRBL2MACH_UPDATE_AS");
+    if(version_number(tag) > version_number(as && *as ? as : GRBL2MACH_VERSION)) {
+        EnterCriticalSection(&lock);
+        copy_str(update_version, sizeof(update_version), latest);
+        LeaveCriticalSection(&lock);
+        printf("[update] GRBL2MACH %s is available (this is %s): %ls\n", latest, GRBL2MACH_VERSION, RELEASE_URL);
+        PostMessageA(hwnd, WM_APP_UPDATE, 0, 0);
+    } else
+        printf("[update] GRBL2MACH %s is the latest version\n", GRBL2MACH_VERSION);
+    fflush(stdout);
+
+    return 0;
+}
+
+static void on_update_found (void)
+{
+    char text[64];
+
+    EnterCriticalSection(&lock);
+    snprintf(text, sizeof(text), "Update available: %s", update_version);
+    LeaveCriticalSection(&lock);
+    SetWindowTextA(btn_update, text);
+    ShowWindow(btn_update, SW_SHOW);
+    RECT r;
+    GetClientRect(hwnd, &r);
+    layout(r.right, r.bottom);
+    InvalidateRect(hwnd, NULL, FALSE);
+
+    tray.uFlags = NIF_INFO;
+    snprintf(tray.szInfoTitle, sizeof(tray.szInfoTitle), "GRBL2MACH %s is available", update_version);
+    copy_str(tray.szInfo, sizeof(tray.szInfo), "Click \"Update available\" in the GRBL2MACH window to download it.");
+    tray.dwInfoFlags = NIIF_INFO;
+    Shell_NotifyIconA(NIM_MODIFY, &tray);
 }
 
 /* --- Window ------------------------------------------------------------------------------------ */
@@ -1104,12 +1251,14 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             btn_about = CreateWindowA("BUTTON", "About", bs, 0, 0, 0, 0, h, (HMENU)ID_ABOUT, inst, NULL);
             btn_clear = CreateWindowA("BUTTON", "Clear", bs, 0, 0, 0, 0, h, (HMENU)ID_CLEAR, inst, NULL);
             chk_all = CreateWindowA("BUTTON", "All messages", bs, 0, 0, 0, 0, h, (HMENU)ID_ALL, inst, NULL);
+            btn_update = CreateWindowA("BUTTON", "Update available", bs & ~WS_VISIBLE, 0, 0, 0, 0, h, (HMENU)ID_UPDATE, inst, NULL);
             HMENU menu = GetSystemMenu(h, FALSE);
             AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuA(menu, MF_STRING, SYS_THEME_AUTO, "Theme: as Windows");
             AppendMenuA(menu, MF_STRING, SYS_THEME_LIGHT, "Theme: light");
             AppendMenuA(menu, MF_STRING, SYS_THEME_DARK, "Theme: dark");
             AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
+            AppendMenuA(menu, MF_STRING | (read_update_check() ? MF_CHECKED : 0), SYS_UPDATES, "Check for updates at start");
             AppendMenuA(menu, MF_STRING, SYS_ABOUT, "About GRBL2MACH...");
             list = CreateWindowExA(0, WC_LISTVIEWA, "", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL,
                                    0, 0, 0, 0, h, (HMENU)ID_LIST, inst, NULL);
@@ -1118,7 +1267,7 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             ListView_InsertColumn(list, 0, &col);
             theme_choice = read_theme_choice();
             apply_theme();
-            HWND controls[] = { btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, list };
+            HWND controls[] = { btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, btn_update, list };
             for(size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++)
                 SendMessageA(controls[i], WM_SETFONT, (WPARAM)font_text, TRUE);
             char editor[MAX_PATH];
@@ -1139,6 +1288,8 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             compute_view(&shown);
             fill_list();
             SetTimer(h, 1, 250, NULL);
+            if(read_update_check())
+                CloseHandle(CreateThread(NULL, 0, update_main, NULL, 0, NULL));
             return 0;
         }
 
@@ -1192,6 +1343,12 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 case SYS_THEME_LIGHT: set_theme_choice(Theme_Light); return 0;
                 case SYS_THEME_DARK: set_theme_choice(Theme_Dark); return 0;
                 case SYS_ABOUT: on_about(); return 0;
+                case SYS_UPDATES: {
+                    DWORD on = !read_update_check();
+                    RegSetKeyValueA(HKEY_CURRENT_USER, SETTINGS_KEY, "UpdateCheck", REG_DWORD, &on, sizeof(on));
+                    CheckMenuItem(GetSystemMenu(h, FALSE), SYS_UPDATES, MF_BYCOMMAND | (on ? MF_CHECKED : MF_UNCHECKED));
+                    return 0;
+                }
             }
             break;
 
@@ -1208,6 +1365,10 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_APP_LOG:
             refresh();
+            return 0;
+
+        case WM_APP_UPDATE:
+            on_update_found();
             return 0;
 
         case WM_NOTIFY: {
@@ -1254,6 +1415,9 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     break;
                 case ID_ABOUT:
                     on_about();
+                    break;
+                case ID_UPDATE:
+                    ShellExecuteW(h, L"open", RELEASE_URL, NULL, NULL, SW_SHOWNORMAL);
                     break;
             }
             return 0;

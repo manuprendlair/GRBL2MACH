@@ -49,6 +49,7 @@
 #include "grbl_interface.h"
 #include "platform.h"
 #include "slicer.h"
+#include "mcode_alarm.h"
 #include "mach3.h"
 #include "irq_lock.h"
 #include "rnr/rnr_os.h"
@@ -59,6 +60,7 @@
 #include "grbl/stepper.h"
 #include "grbl/state_machine.h"
 #include "grbl/system.h"
+#include "grbl/machine_limits.h"
 
 #ifndef SQUARING_ENABLED
 #define SQUARING_ENABLED 0
@@ -636,9 +638,56 @@ static uint_fast16_t valueSetAtomic (volatile uint_fast16_t *ptr, uint_fast16_t 
     return __atomic_exchange_n(ptr, value, __ATOMIC_SEQ_CST);
 }
 
+// GRBL2MACH: a maximum travel ($130-$133) changed after homing. grblHAL then takes the axis off
+// the homed axes without a word, and soft limits and jog clipping stop applying to it until the
+// next homing: a jog can run into the mechanical stop. When the axis' machine coordinates do not
+// depend on the travel (origin set where homing ends, $22 bit 3, or homing in the positive
+// direction), the bridge keeps it homed and applies the new travel at once. Otherwise
+// (coordinates counted from the far end of the travel) it raises ALARM:11, homing required.
+// homed_seen is sampled on every pass of the core's main loop, so it holds the homed axes from
+// just before the setting was written.
+static axes_signals_t homed_seen;
+static float travel_seen[N_AXIS];
+static bool travel_known;
+
+static void check_travel_change (settings_t *settings)
+{
+    axes_signals_t kept = {0}, lost = {0};
+
+    for(uint_fast8_t idx = 0; travel_known && idx < N_AXIS; idx++) {
+        if(settings->axis[idx].max_travel == travel_seen[idx] || !(homed_seen.mask & bit(idx)) || (sys.homed.mask & bit(idx)))
+            continue;
+        if(!settings->homing.flags.force_set_origin && (settings->homing.dir_mask.value & bit(idx)))
+            lost.mask |= bit(idx);
+        else
+            kept.mask |= bit(idx);
+    }
+
+    for(uint_fast8_t idx = 0; idx < N_AXIS; idx++)
+        travel_seen[idx] = settings->axis[idx].max_travel;
+    travel_known = true;
+
+    if(kept.mask) {
+        sys.homed.mask |= kept.mask;
+        limits_set_work_envelope();
+        report_add_realtime(Report_Homed);
+        for(uint_fast8_t idx = 0; idx < N_AXIS; idx++)
+            if(kept.mask & bit(idx))
+                fprintf(stderr, "[limits] max travel of %c changed after homing: still homed, soft limits follow the new travel (%.3f mm)\n",
+                         "XYZABC"[idx], -settings->axis[idx].max_travel);
+    }
+    if(lost.mask) {
+        fprintf(stderr, "[limits] max travel changed after homing on axes 0x%02X, whose coordinates depend on it: ALARM:11, home the machine\n", (unsigned)lost.mask);
+        system_raise_alarm(Alarm_HomingRequired);
+        grbl.report.feedback_message(Message_HomingCycleRequired);
+    }
+    homed_seen = sys.homed;
+}
+
 void settings_changed (settings_t *settings, settings_changed_flags_t changed)
 {
     mach3_settings_changed();   // GRBL2MACH: write changed settings back to the Mach3 profile
+    check_travel_change(settings);
 
     if(changed.spindle) {
         spindleConfig(spindle_get_hal(spindle_id, SpindleHAL_Configured));
@@ -743,6 +792,7 @@ void sim_process_realtime (uint_fast16_t state)
     slicer_core_poll(); // GRBL2MACH: slicer work on the core thread (reconnection)
     slicer_safe_stop_poll(); // GRBL2MACH: controlled stop (client gone, program closing)
     slicer_jog_poll(); // GRBL2MACH: jog cancelled: the machine stops at once
+    homed_seen = sys.homed; // GRBL2MACH: homed axes before any setting change (check_travel_change)
     if(sim.greet_client) { // GRBL2MACH: a new TCP client gets the welcome message, as after a controller reset
         sim.greet_client = false;
         grbl.report.init_message(hal.stream.write);
@@ -893,6 +943,8 @@ bool driver_init ()
         .set_pin_description = auxSetPinDescription
     };
     ioports_add_digital(&aux);
+
+    mcode_alarm_init();    // GRBL2MACH: M101, alarm raised by a macro
 
 	board_init();
 

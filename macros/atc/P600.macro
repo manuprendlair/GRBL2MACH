@@ -71,12 +71,27 @@
 #<_atc_manual_x> = 0
 #<_atc_manual_y> = 0
 
-; ******** TOOL LENGTH ********
-; 1 = measure the tool on the tool length sensor after loading it (sensor at G59.3)
+; ******** CHECKS AND TOOL LENGTH (tool length sensor at G59.3, probe P1) ********
+; 1 = check that the spindle is empty before loading a tool (and after any unload), and
+;     that a tool is there after loading it; a failed check raises ALARM:50 (M101)
+#<_atc_check> = 0
+; Machine Z of the spindle when the face of a collet nut (without cutter) touches the
+; sensor. When Z cannot go that low: touch Z of a tool minus the length of its cutter below
+; the nut face (caliper). The sensor plate must be wider than the hole of the nut.
+#<_atc_nut_z> = 0
+; Machine Z of the spindle when its bare nose touches the sensor; 0 = Z cannot go that low
+; (the check then goes down to _atc_nut_z, or to the lowest Z: a tool sticking out less
+; than that below its nut is not seen)
+#<_atc_empty_z> = 0
+; Tolerance on these heights
+#<_atc_check_margin> = 1
+; 1 = measure the tool after loading it: length offset (G43.1) = touch Z - _atc_nut_z
 #<_atc_measure> = 0
-; Machine Z where the measuring probe starts
+; Alarm when a tool measures more than this away from its last measurement (0 = no check)
+#<_atc_length_tol> = 0
+; Machine Z where the sensor moves start (above the longest tool)
 #<_atc_measure_start_z> = -5
-; Probe distance and feed for the first touch, then retract and second touch
+; Probe distance (without check) and feed for the first touch, then retract and second touch
 #<_atc_seek_dist> = 50
 #<_atc_seek_feed> = 300
 #<_atc_retract_dist> = 2

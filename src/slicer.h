@@ -29,6 +29,7 @@ bool slicer_reconnect (void);                     // user request: link closed a
 void slicer_set_phase (slice_kind_t kind, int axis); // kind of motion the next slices belong to; any thread
 void slicer_probe_end (void);                     // end of a probing cycle: position and probe position from the machine; core thread
 void slicer_core_poll (void);                     // realtime hook; core thread
+bool slicer_wait_machine_idle (uint32_t timeout_ms); // waits until the machine has run every slice sent; core thread
 // Controlled stop when nobody is left to supervise the job (sender gone, program closing): feed
 // hold (deceleration ramp, position kept), then spindle and coolant off and the program flushed.
 // Never resumes by itself.
