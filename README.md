@@ -872,18 +872,26 @@ and `$31` when its Spindle/Laser switch is used: set them to the same values in 
 
 ## Roadmap
 
-1. Validate the controller with BreakoutCNC's diagnostic tool (connection, reset, status).
-2. ~~Build the simulator on Windows; slice sink interface with the file implementation.~~ Done.
-3. ~~RNR USB sink.~~ Done, tested on the reference machine without a tool.
-4. ~~USB captures of Mach3 driving the same machine; bridge aligned on them.~~ Done.
-5. ~~Homing and probing using the controller's hardware stop and latch.~~ Done, tested on the
-   reference machine.
-6. ~~Spindle and outputs.~~ Done, spindle tested on the reference machine (flood and mist against the
-   fake controller only). ~~Mach3 XML profile importer.~~ Done.
-7. Hardening: behaviour on failures during a job and PC timing margins. In progress.
-8. Next: tests on a low-end dedicated PC, feedback from other boards and machines.
-9. ~~SD card emulation: files, G65 macros, `tc.macro`.~~ Done (fake controller). Next: an automatic
-   tool changer of the RapidChange kind driven by `tc.macro`, then probing cycles as `G65` macros.
+**Done**
+- USB link to the controller, aligned on captures of Mach3; homing and probing with the board's own hardware
+  stop; spindle and outputs; Mach3 profile import and online editor.
+- Behaviour on failures during a job (USB, sender, e-stop, slow PC); status window; Windows installer.
+- 0.1.8: two probes, hard limits, `SD` folder with `G65` macros and `tc.macro`, macros for a screw-on collet
+  nut changer, update notice.
+
+**Next**
+- Tool changer setup assistant in the GRBL2MACH window: positions and heights taken from the machine, retries,
+  manual change position, test of a load and an unload, changer on/off, instead of editing `P600.macro` by hand.
+- Probing tab in the same window: measure the tool in the spindle in one click, and compensate the travel of
+  the 3D probe before it triggers (in Z, and in X and Y for each stylus).
+- A visible *Settings* button for the options that are now in the title bar menu.
+- The reason of a failed tool change check shown in the window.
+
+**Help wanted**
+- Reports from other boards, machines, senders and low-end PCs, and from racks with several pockets: please open an
+  [issue](https://github.com/manuprendlair/GRBL2MACH/issues).
+
+No dates: this is a spare-time project, and the order may change.
 
 ## Safety
 
