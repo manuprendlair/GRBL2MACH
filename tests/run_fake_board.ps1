@@ -530,6 +530,25 @@ function Test-TwoProbes {
     Check ((& $zOf $p0) -eq -500) "G38.2 (main probe) after all that: contact at Z=$(& $zOf $p0) steps"
 }
 
+function Test-ProbeAfterMove {
+    "--- probe: probing right after moves of many lengths (some end on slices without steps: the run must still close)"
+    $dir = Join-Path $OutDir "probe_after_move"; $log = Join-Path $dir "fake.log"
+    $s = Start-Sim "-f `"$log`" --rnr-in probe=2" $dir ($Port + 56) @{ GRBL2MACH_FAKE_PROBE_Z = "-90000" }
+    $inv = [Globalization.CultureInfo]::InvariantCulture; $rnd = New-Object Random 3; $n = 0; $stuck = ""
+    try {
+        foreach ($l in '$X', '$452=0', '$110=5000', '$111=5000', '$112=5000', '$120=200', '$121=200') { Invoke-Line $s $l | Out-Null }
+        while ($n -lt 25 -and -not $stuck) {
+            $x = ($rnd.Next(-300, 300) / 100).ToString($inv); $y = ($rnd.Next(-300, 300) / 100).ToString($inv)
+            $z = if ($n % 2) { "0.2" } else { "-0.2" }
+            Send-Sim $s "G90 G0 X$x Y$y`nG91 G38.3 Z$z F600`n"
+            $out = ""; for ($i = 0; $i -lt 200 -and $out -notmatch "PRB"; $i++) { Start-Sleep -Milliseconds 25; $out += Read-Sim $s }
+            if ($out -match "PRB") { $n++ } else { $stuck = "X$x Y$y" }
+        }
+        if ($stuck) { Send-Sim $s ([string][char]0x18); Start-Sleep -Milliseconds 500; Read-Sim $s | Out-Null }
+    } finally { Stop-Sim $s }
+    Check ($n -eq 25) "25 moves followed by a probing move$(if ($stuck) { ": never started after the move to $stuck" })"
+}
+
 function Test-ProbeSwitchSpindle {
     "=== probe: spindle turning while the probe input is switched (tool changer tightening): speed and output sent again"
     $dir = Join-Path $OutDir "probe_spindle"; $log = Join-Path $dir "fake.log"
@@ -1473,7 +1492,7 @@ if ($Scenario -in "estop", "all") { Test-EStop $false; Test-EStop $true; Test-ES
 if ($Scenario -in "outputs", "all") { Test-Outputs; Test-SpindleDirection; Test-AuxOutputs; Test-PwmRange }
 if ($Scenario -in "pins", "all") { Test-Pins }
 if ($Scenario -in "home", "all") { Test-Home; Test-HardLimits; Test-TravelChange }
-if ($Scenario -in "probe", "all") { Test-Probe; Test-TwoProbes; Test-ProbeSwitchSpindle }
+if ($Scenario -in "probe", "all") { Test-Probe; Test-TwoProbes; Test-ProbeSwitchSpindle; Test-ProbeAfterMove }
 if ($Scenario -in "mach3", "all") { Test-Mach3 }
 if ($Scenario -in "pace", "all") { Test-Pace }
 if ($Scenario -in "jogs", "all") { Test-Jogs }
