@@ -876,6 +876,8 @@ and `$31` when its Spindle/Laser switch is used: set them to the same values in 
 - USB link to the controller, aligned on captures of Mach3; homing and probing with the board's own hardware
   stop; spindle and outputs; Mach3 profile import and online editor.
 - Behaviour on failures during a job (USB, sender, e-stop, slow PC); status window; Windows installer.
+- 0.1.9: a probing move, a jog or a homing could stay blocked after some moves, the bridge no longer answering
+  the sender: fixed.
 - 0.1.8: two probes, hard limits, `SD` folder with `G65` macros and `tc.macro`, macros for a screw-on collet
   nut changer, update notice.
 
