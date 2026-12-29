@@ -174,6 +174,7 @@ o290 endwhile
 #<again> = 1
 o390 while [#<again> EQ 1]
 #<again> = 0
+#<loose> = 0
 o400 if [#<new> EQ 0]
   (debug, No tool to load)
 o400 elseif [#<new> GT #<_atc_pockets>]
@@ -207,13 +208,13 @@ o400 else
       M5
     o425 endif
     G53 G0 Z[#<_atc_safe_z>]
-    o430 if [#<tight> NE 1 AND #<_atc_no_trip_pause> EQ 1]
-      (print, Torque limiter did not trip: tool #<new> may not be tight. Check it, then cycle start)
-      M0
-    o430 elseif [#<tight> NE 1]
-      (print, Torque limiter did not trip: tool #<new> screwed to the full travel)
+    ; no trip: the nut was not taken (seen at the sensor, then loaded again), or the tool is
+    ; there but not tight (pause after the sensor, see below)
+    o430 if [#<tight> NE 1]
+      (print, Torque limiter switch did not trip: tool #<new> screwed to the full travel)
+      #<loose> = #<_atc_no_trip_pause>
     o430 else
-      (debug, Torque limiter tripped)
+      (debug, Torque limiter switch tripped)
     o430 endif
   o420 else
     G53 G1 Z[#<_atc_thread_z> - #<_atc_load_travel>] F[#<_atc_feed>]
@@ -283,6 +284,16 @@ o600 if [#<new> NE 0 AND [#<_atc_check> EQ 1 OR #<_atc_measure> EQ 1]]
 o600 endif
 o390 endwhile
 M61 Q[#<new>]
+
+; a tool is in the spindle but the limiter switch never tripped: the operator checks it.
+; Tightening it by hand may move the cutter: its length is measured again
+o650 if [#<loose> EQ 1]
+  (print, Tool #<new> may not be tight, the torque limiter switch did not trip. Check it, then cycle start)
+  M0
+  o655 if [#<_atc_measure> EQ 1]
+    G65 P602
+  o655 endif
+o650 endif
 
 ; ************ TEARDOWN ************
 G[#<units>]

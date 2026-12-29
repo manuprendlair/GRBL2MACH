@@ -466,6 +466,8 @@ void board_init (void)
     fs_stream_init();
     if(!fs_posix_mount("/", fsdir))
         printf("No such directory: %s\n", fsdir);
+    else
+        gui_set_sd_dir(fsdir);
 }
 
 static int bridge_main(int argc, char *argv[])

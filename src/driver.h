@@ -79,3 +79,5 @@
 
 // true while a hal.delay_ms() countdown is running (e.g. the grbl thread blocked in a G4 dwell)
 bool driver_delay_pending (void);
+// true when a toolsetter input is set ($450)
+bool driver_has_toolsetter (void);

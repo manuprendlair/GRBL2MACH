@@ -1216,7 +1216,7 @@ function Test-Atc {
         $msgs += Invoke-Line $s "G65 P600"
         Invoke-GCode $s ("#<_atc_pockets>=3;#<_atc_p1_x>=10;#<_atc_p1_y>=20;#<_atc_pn_x>=30;#<_atc_pn_y>=40;" +
                          "#<_atc_entry_z>=-15;#<_atc_lock_z>=-25;#<_atc_thread_z>=-20;#<_atc_load_travel>=3;#<_atc_spin_above>=5;#<_atc_safe_z>=-2;" +
-                         "#<_atc_load_spin_wait>=0;#<_atc_unload_spin_wait>=0;#<_atc_unload_dwell>=0.5;#<_atc_feed>=2000")
+                         "#<_atc_load_spin_wait>=0;#<_atc_unload_spin_wait>=0;#<_atc_unload_dwell>=0.5;#<_atc_feed>=2000;#<_atc_check>=0;#<_atc_measure>=0;#<_atc_no_trip_pause>=1")
         $msgs += Invoke-Line $s "T2 M6"; $msgs += Invoke-Line $s "G4 P0"
         $p2 = Get-MPos (Wait-State $s "Idle"); $t2 = Invoke-Line $s '$G'
         $msgs += Invoke-Line $s "T3 M6"; $msgs += Invoke-Line $s "G4 P0"
@@ -1233,6 +1233,10 @@ function Test-Atc {
         Send-Sim $s "~"
         $msgs += $hold + (Invoke-Line $s "G4 P0")
         $p4 = Get-MPos (Wait-State $s "Idle"); $t4 = Invoke-Line $s '$G'
+        # same place, limiter off: plain move to the full travel, neither pause nor message
+        Invoke-GCode $s "M61 Q0;#<_atc_limiter>=0"
+        $plain = Invoke-Line $s "T1 M6"; $plain += Invoke-Line $s "G4 P0"
+        Wait-State $s "Idle" | Out-Null; $t5 = Invoke-Line $s '$G'
     } finally { Stop-Sim $s }
     $r = Read-FakeLog $log
     "  messages: " + ((($msgs -split "`n") | Where-Object { $_ -match "MSG|error" } | ForEach-Object { $_.Trim() }) -join " | ")
@@ -1242,6 +1246,7 @@ function Test-Atc {
     Check ($p3[0] -eq 30 -and $p3[1] -eq 40 -and $t3 -match "T3 ") "T3 loaded from the last pocket (X$($p3[0]) Y$($p3[1]))"
     Check ($p1[0] -eq 10 -and $p1[1] -eq 20 -and $t1 -match "T1 ") "single pocket: T1 at pocket 1, last pocket ignored (X$($p1[0]) Y$($p1[1]))"
     Check ($hold -match "did not trip" -and $t4 -match "T2 ") "limiter not tripped: pause with a message, change completed after cycle start"
+    Check ($plain -notmatch "did not trip|PRB:|error:|ALARM" -and $t5 -match "T1 ") "limiter off: loaded without a probing move, no pause"
     Check ($msgs -match "Tool 2\.000 in the spindle") "macro messages reach the sender"
     Check ($r.Stats.rejected -eq 0 -and $r.Stats.seq_errors -eq 0) "no rejected slice, no sequence error"
 }
@@ -1417,6 +1422,17 @@ function Test-AtcRetry {
         $drop2 = & $run "T0 M6"
         Invoke-GCode $s "G91 G0 X1;G90"
         $moved = & $run "T1 M6"
+        # limiter switch never trips, pause asked: retries as before when no tool is found; a tool
+        # found at the sensor is checked by the operator, then measured again
+        Invoke-GCode $s "#<_atc_no_trip_pause>=1;#<_t_fix>=0;#<_atc_nut_z>=-40.5;#<_atc_load_retries>=1;M61 Q0"
+        $noNut = & $run "T1 M6"
+        Invoke-GCode $s "#<_atc_nut_z>=-50;M61 Q0"
+        Send-Sim $s "T1 M6`n"
+        $loose = ""; for ($i = 0; $i -lt 300 -and $loose -notmatch "may not be tight|ALARM:|error:"; $i++) { Start-Sleep -Milliseconds 100; $loose += Read-Sim $s }
+        $held = Wait-State $s "Hold:0|Hold:1|Hold" 10000
+        Send-Sim $s "~"
+        for ($i = 0; $i -lt 200 -and $loose -notmatch "in the spindle\]|ALARM:|error:"; $i++) { Start-Sleep -Milliseconds 100; $loose += Read-Sim $s }
+        Wait-State $s "Idle" | Out-Null; $looseTool = Invoke-Line $s '$G'
     } finally { Stop-Sim $s }
     $count = { param($t, $w) [regex]::Matches($t, $w).Count }
     Check ($default -match "retries 2\.000 0\.000") "defaults: 2 retries for loading, 0 for unloading"
@@ -1426,6 +1442,8 @@ function Test-AtcRetry {
     # touches reported by the change: spindle empty check 1, tool measure 2
     Check ((& $count $drop "PRB:[^\]]*:1\]") -eq 1 -and (& $count $next "PRB:[^\]]*:1\]") -eq 2 -and $next -match "measured") "T0 then T1: spindle not checked a second time"
     Check ((& $count $moved "PRB:[^\]]*:1\]") -eq 3 -and $moved -match "measured") "machine moved after T0: checked again before loading"
+    Check ((& $count $noNut "not taken") -eq 1 -and $noNut -notmatch "may not be tight" -and $noNut -match "ALARM:50") "switch not tripped, no tool at the sensor: loaded again, no pause"
+    Check ($held -match "Hold" -and (& $count $loose "measured: length 10\.000") -eq 2 -and $loose -notmatch "ALARM:|error:" -and $looseTool -match " T1 .*G43\.1|G43\.1.* T1 ") "switch not tripped, tool at the sensor: pause, measured again after cycle start"
     Check ((& $count $stuck0 "unloading it again") -eq 0 -and $stuck0 -match "ALARM:50") "0 retry: ALARM:50 at once"
 }
 

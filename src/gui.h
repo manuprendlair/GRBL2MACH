@@ -5,7 +5,8 @@
 
   Launched from a shortcut or by a double-click, the bridge shows a small window instead of its
   console: a status light, the controller and sender state, the problems reported, and a few
-  actions (reconnect the controller, load another Mach3 profile, open the log). Everything the
+  actions (reconnect the controller, load another Mach3 profile, open the log). A second tab sets
+  up the tool changer (gui_atc.c). Everything the
   program prints is captured and also written to a log file next to the program (logs\).
   Launched from a terminal, or with --no-gui, it runs in its console as before.
 */
@@ -41,6 +42,7 @@ bool gui_active (void);
 void gui_set_phase (gui_phase_t phase);
 void gui_set_profile (const char *path, bool given);   // given: --mach3 on the command line
 void gui_set_listen (const char *addr, unsigned port);
+void gui_set_sd_dir (const char *path);                 // folder used as the SD card
 void gui_set_controller (const char *info);
 // The bridge has ended with this code: the window stays open until the user closes it.
 int gui_finish (int rc);
@@ -53,6 +55,7 @@ static inline bool gui_active (void) { return false; }
 static inline void gui_set_phase (gui_phase_t phase) { (void)phase; }
 static inline void gui_set_profile (const char *path, bool given) { (void)path; (void)given; }
 static inline void gui_set_listen (const char *addr, unsigned port) { (void)addr; (void)port; }
+static inline void gui_set_sd_dir (const char *path) { (void)path; }
 static inline void gui_set_controller (const char *info) { (void)info; }
 static inline int gui_finish (int rc) { return rc; }
 

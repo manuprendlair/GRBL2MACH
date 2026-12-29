@@ -51,6 +51,7 @@
 #include "slicer.h"
 #include "mcode_alarm.h"
 #include "mach3.h"
+#include "atc_link.h"
 #include "irq_lock.h"
 #include "rnr/rnr_os.h"
 
@@ -392,6 +393,11 @@ static status_code_t set_toolsetter_input (setting_id_t id, uint_fast16_t value)
 static uint32_t get_toolsetter_input (setting_id_t id)
 {
     return toolsetter.input;
+}
+
+bool driver_has_toolsetter (void)
+{
+    return toolsetter.input != 0;
 }
 
 static status_code_t set_toolsetter_low (setting_id_t id, uint_fast16_t value)
@@ -791,6 +797,7 @@ void sim_process_realtime (uint_fast16_t state)
         irq_lock_core_yield(true);
     slicer_core_poll(); // GRBL2MACH: slicer work on the core thread (reconnection)
     slicer_safe_stop_poll(); // GRBL2MACH: controlled stop (client gone, program closing)
+    atc_link_poll(); // GRBL2MACH: machine state for the tool changer page of the window
     slicer_jog_poll(); // GRBL2MACH: jog cancelled: the machine stops at once
     homed_seen = sys.homed; // GRBL2MACH: homed axes before any setting change (check_travel_change)
     if(sim.greet_client) { // GRBL2MACH: a new TCP client gets the welcome message, as after a controller reset

@@ -27,6 +27,8 @@ powershell -File tests\run_slices.ps1
 node tests\mach3_editor_test.js
 ```
 
+- `powershell -File tests\run_gui_atc.ps1` drives the *ATC* tab of the window on the fake controller (about a minute, no
+  other GRBL2MACH window open). Run it after a change in `src/gui_*.c`, `src/atc_*.c` or `macros/atc`.
 - `-Scenario <name>` runs one scenario of the fake controller (`src/rnr/rnr_fake.c`). See the `ValidateSet` at the top of
   the script for the names.
 - On Windows the program's console input cannot be piped. Drive it over TCP with `-p <port>`.

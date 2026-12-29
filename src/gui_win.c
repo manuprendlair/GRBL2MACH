@@ -10,6 +10,9 @@
   Update notice: at start, a thread of its own asks GitHub for the latest release (one HTTPS
   request, nothing sent but the program name and version). A newer version shows a button in
   the header that opens the release page. Off from the window menu ("Check for updates").
+
+  Pages: the header and the tabs are always there; the status page is drawn here, the tool
+  changer page in gui_atc.c.
 */
 
 #ifndef _WIN32_WINNT
@@ -30,6 +33,7 @@
 #include <wchar.h>
 
 #include "gui.h"
+#include "gui_page.h"
 #include "slicer.h"
 #include "build_info.h"
 
@@ -55,16 +59,13 @@
 #define WM_APP_TRAY     (WM_APP + 2)
 #define WM_APP_UPDATE   (WM_APP + 3)
 
-enum { ID_LIST = 100, ID_RECONNECT, ID_PROFILE, ID_EDIT, ID_LOG, ID_CLEAR, ID_ALL, ID_ABOUT, ID_UPDATE };
+enum { ID_LIST = 100, ID_RECONNECT, ID_PROFILE, ID_EDIT, ID_LOG, ID_CLEAR, ID_ALL, ID_ABOUT, ID_UPDATE,
+       ID_TAB_STATUS, ID_TAB_ATC };
+enum { Page_Status, Page_Atc };
 enum { Led_Grey, Led_Green, Led_Orange, Led_Red, Led_Count };
 typedef enum { Lvl_Info, Lvl_Warning, Lvl_Problem } level_t;
 
 static const COLORREF led_colors[Led_Count] = { RGB(156, 163, 175), RGB(34, 165, 91), RGB(245, 158, 11), RGB(220, 38, 38) };
-
-typedef struct {
-    COLORREF bg, surface, surface_down, text, muted, line, warn, red, accent;
-    bool dark;
-} palette_t;
 
 static const palette_t light_palette = {
     RGB(255, 255, 255), RGB(243, 244, 246), RGB(229, 231, 235), RGB(17, 24, 39), RGB(107, 114, 128),
@@ -122,7 +123,7 @@ static DWORD restart_of;            // --restart-of: process to wait for before 
 static char exe_path[MAX_PATH], exe_dir[MAX_PATH];
 
 static CRITICAL_SECTION lock;       // everything below, between the reader and the window
-static char profile_path[MAX_PATH], listen_str[80], controller_str[200];
+static char sd_path[MAX_PATH], profile_path[MAX_PATH], listen_str[80], controller_str[200];
 static bool profile_given;
 static entry_t entries[MAX_ENTRIES];
 static int entry_first, entry_count;
@@ -138,7 +139,8 @@ static char log_path[MAX_PATH];
 static FILE *log_file;
 
 static HANDLE window_thread, window_ready;
-static HWND hwnd, list, btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, btn_update;
+static HWND hwnd, list, btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, btn_update, tab_status, tab_atc;
+static int current_page = Page_Status;
 static HFONT font_title, font_text, font_bold;
 static int dpi = 96;
 static view_t shown;
@@ -617,7 +619,9 @@ static void fill (HDC dc, int x, int y, int w, int h, COLORREF col)
 
 // Layout, in pixels at 96 dpi
 #define HEADER_H    84
-#define ROWS_Y      96
+#define TABS_H      34
+#define PAGE_Y      (HEADER_H + TABS_H + 10)
+#define ROWS_Y      PAGE_Y
 #define ROW_H       24
 #define ROWS        5
 #define SECTION_Y   (ROWS_Y + ROWS * ROW_H + 12)
@@ -647,6 +651,11 @@ static void paint (HDC dc, int w, int h)
     draw_text(dc, font_title, COL_TEXT, v->title, tx, S(14), tw, S(30), DT_END_ELLIPSIS);
     draw_text(dc, font_text, v->led == Led_Red ? COL_RED : COL_MUTED, v->detail, tx, S(44), tw, S(22), DT_END_ELLIPSIS);
     fill(dc, 0, S(HEADER_H), w, 1, COL_LINE);
+    fill(dc, 0, S(HEADER_H + TABS_H), w, 1, COL_LINE);
+    if(current_page == Page_Atc) {
+        atc_page_paint(dc);
+        return;
+    }
 
     // Rows
     struct { const char *label, *value; COLORREF col; UINT flags; } rows[ROWS] = {
@@ -678,6 +687,11 @@ static void layout (int w, int h)
 {
     int bh = S(30), by = h - S(FOOTER_H) + (S(FOOTER_H) - bh) / 2, x = S(MARGIN);
     HWND buttons[] = { btn_reconnect, btn_profile, btn_edit, btn_log };
+
+    MoveWindow(tab_status, S(MARGIN), S(HEADER_H) + 1, S(80), S(TABS_H) - 1, TRUE);
+    MoveWindow(tab_atc, S(MARGIN) + S(80), S(HEADER_H) + 1, S(80), S(TABS_H) - 1, TRUE);
+    atc_page_layout(S(PAGE_Y), w, h);
+
     int widths[] = { 160, 120, 100, 90 };
 
     for(int i = 0; i < 4; i++) {
@@ -728,6 +742,19 @@ static void fill_list (void)
     InvalidateRect(list, NULL, TRUE);
 }
 
+static void show_page (int new_page)
+{
+    HWND status[] = { btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, list };
+
+    current_page = new_page;
+    for(size_t i = 0; i < sizeof(status) / sizeof(status[0]); i++)
+        ShowWindow(status[i], new_page == Page_Status ? SW_SHOW : SW_HIDE);
+    atc_page_show(new_page == Page_Atc);
+    InvalidateRect(tab_status, NULL, FALSE);
+    InvalidateRect(tab_atc, NULL, FALSE);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 /* --- Actions ----------------------------------------------------------------------------------- */
 
 static void append_arg (char *cmd, size_t size, const char *arg)
@@ -735,7 +762,8 @@ static void append_arg (char *cmd, size_t size, const char *arg)
     size_t len = strlen(cmd);
     bool quote = !*arg || strpbrk(arg, " \t");
 
-    snprintf(cmd + len, size - len, quote ? " \"%s\"" : " %s", arg);
+    // No space in front of the program name: the new process would take its own path as an argument
+    snprintf(cmd + len, size - len, quote ? "%s\"%s\"" : "%s%s", len ? " " : "", arg);
 }
 
 static bool spawn (const char *cmd, HANDLE out, PROCESS_INFORMATION *pi)
@@ -906,6 +934,9 @@ static void on_close (void)
         DestroyWindow(hwnd);
         return;
     }
+    if(atc_page_unsaved() && MessageBoxA(hwnd, "The tool changer settings you changed are not applied.\n\nClose without them?",
+                                         "GRBL2MACH", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
     compute_view(&shown);
     if(shown.moving && MessageBoxA(hwnd, "A job or a move is in progress.\n\nStop the machine and close GRBL2MACH?",
                                    "GRBL2MACH", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
@@ -922,7 +953,7 @@ static void on_close (void)
 /* --- Theme, buttons, About --------------------------------------------------------------------- */
 
 static int theme_choice = Theme_Auto;
-static HBRUSH bg_brush;
+static HBRUSH bg_brush, field_brush;
 
 static int read_theme_choice (void)
 {
@@ -976,6 +1007,10 @@ static void apply_theme (void)
     SetWindowTheme(list, dark ? L"DarkMode_Explorer" : L"Explorer", NULL);
     ListView_SetBkColor(list, pal->bg);
     ListView_SetTextBkColor(list, pal->bg);
+    if(field_brush)
+        DeleteObject(field_brush);
+    field_brush = CreateSolidBrush(pal->surface);
+    atc_page_theme();
 
     HMENU menu = GetSystemMenu(hwnd, FALSE);
     CheckMenuRadioItem(menu, SYS_THEME_AUTO, SYS_THEME_DARK, SYS_THEME_AUTO + 0x10 * theme_choice, MF_BYCOMMAND);
@@ -998,10 +1033,20 @@ static void draw_button (const DRAWITEMSTRUCT *di)
     RECT r = di->rcItem;
     bool down = di->itemState & ODS_SELECTED, disabled = di->itemState & ODS_DISABLED;
     bool focus = (di->itemState & ODS_FOCUS) && !(di->itemState & ODS_NOFOCUSRECT);
-    bool on = (di->CtlID == ID_ALL && list_all) || di->CtlID == ID_UPDATE;
+    bool on = (di->CtlID == ID_ALL && list_all) || di->CtlID == ID_UPDATE || atc_page_accent((int)di->CtlID);
     char text[64];
 
     FillRect(dc, &r, bg_brush);
+    if(di->CtlID == ID_TAB_STATUS || di->CtlID == ID_TAB_ATC) {
+        bool current = (di->CtlID == ID_TAB_ATC) == (current_page == Page_Atc);
+        GetWindowTextA(di->hwndItem, text, sizeof(text));
+        SetBkMode(dc, TRANSPARENT);
+        draw_text(dc, current ? font_bold : font_text, current || focus ? pal->text : pal->muted, text, r.left, r.top,
+                  r.right - r.left, r.bottom - r.top, DT_CENTER);
+        if(current)
+            fill(dc, r.left + S(8), r.bottom - S(3), r.right - r.left - S(16), S(3), pal->accent);
+        return;
+    }
     HBRUSH face = CreateSolidBrush(on ? pal->accent : down ? pal->surface_down : pal->surface);
     HPEN pen = CreatePen(PS_SOLID, 1, on || focus ? pal->accent : pal->line);
     HGDIOBJ old_brush = SelectObject(dc, face), old_pen = SelectObject(dc, pen);
@@ -1252,6 +1297,9 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             btn_clear = CreateWindowA("BUTTON", "Clear", bs, 0, 0, 0, 0, h, (HMENU)ID_CLEAR, inst, NULL);
             chk_all = CreateWindowA("BUTTON", "All messages", bs, 0, 0, 0, 0, h, (HMENU)ID_ALL, inst, NULL);
             btn_update = CreateWindowA("BUTTON", "Update available", bs & ~WS_VISIBLE, 0, 0, 0, 0, h, (HMENU)ID_UPDATE, inst, NULL);
+            tab_status = CreateWindowA("BUTTON", "Status", bs, 0, 0, 0, 0, h, (HMENU)ID_TAB_STATUS, inst, NULL);
+            tab_atc = CreateWindowA("BUTTON", "ATC", bs, 0, 0, 0, 0, h, (HMENU)ID_TAB_ATC, inst, NULL);
+            atc_page_create(h);
             HMENU menu = GetSystemMenu(h, FALSE);
             AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuA(menu, MF_STRING, SYS_THEME_AUTO, "Theme: as Windows");
@@ -1300,8 +1348,8 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
         case WM_GETMINMAXINFO: {
             MINMAXINFO *mm = (MINMAXINFO *)lp;
-            mm->ptMinTrackSize.x = S(660);
-            mm->ptMinTrackSize.y = S(440);
+            mm->ptMinTrackSize.x = S(720);
+            mm->ptMinTrackSize.y = S(620);
             return 0;
         }
 
@@ -1325,7 +1373,12 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
 
-        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLOREDIT:
+            SetTextColor((HDC)wp, COL_TEXT);
+            SetBkColor((HDC)wp, pal->surface);
+            return (LRESULT)field_brush;
+
+        case WM_CTLCOLORSTATIC:     // a disabled field too
         case WM_CTLCOLORBTN:
             SetBkColor((HDC)wp, COL_BG);
             return (LRESULT)bg_brush;
@@ -1361,6 +1414,7 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             refresh();
             if(list_serial != entry_serial)
                 fill_list();
+            atc_page_timer();
             return 0;
 
         case WM_APP_LOG:
@@ -1388,7 +1442,13 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_COMMAND:
+            if(LOWORD(wp) >= ID_PAGE_ATC) {
+                atc_page_command(LOWORD(wp), HIWORD(wp));
+                return 0;
+            }
             switch(LOWORD(wp)) {
+                case ID_TAB_STATUS: show_page(Page_Status); break;
+                case ID_TAB_ATC: show_page(Page_Atc); break;
                 case ID_RECONNECT: on_reconnect(); break;
                 case ID_PROFILE: on_load_profile(); break;
                 case ID_LOG: ShellExecuteA(h, "open", log_path, NULL, NULL, SW_SHOWNORMAL); break;
@@ -1480,7 +1540,7 @@ static DWORD WINAPI window_main (LPVOID arg)
                        .hCursor = LoadCursorA(NULL, (LPCSTR)IDC_ARROW), .lpszClassName = WINDOW_CLASS };
     RegisterClassExA(&wc);
     HWND w = CreateWindowExA(0, WINDOW_CLASS, "GRBL2MACH " GRBL2MACH_VERSION, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, S(720), S(560), NULL, NULL, wc.hInstance, NULL);
+                             CW_USEDEFAULT, CW_USEDEFAULT, S(760), S(620), NULL, NULL, wc.hInstance, NULL);
     SetEvent(window_ready);
     if(!w)
         return 1;
@@ -1497,6 +1557,59 @@ static DWORD WINAPI window_main (LPVOID arg)
     }
 
     return 0;
+}
+
+/* --- For the pages ------------------------------------------------------------------------------ */
+
+int gui_px (int v)
+{
+    return S(v);
+}
+
+const palette_t *gui_palette (void)
+{
+    return pal;
+}
+
+HFONT gui_font (bool bold)
+{
+    return bold ? font_bold : font_text;
+}
+
+void gui_text (HDC dc, bool bold, COLORREF col, const char *s, int x, int y, int w, int h, UINT flags)
+{
+    draw_text(dc, gui_font(bold), col, s, x, y, w, h, flags);
+}
+
+void gui_fill (HDC dc, int x, int y, int w, int h, COLORREF col)
+{
+    fill(dc, x, y, w, h, col);
+}
+
+const char *gui_program_dir (void)
+{
+    return exe_dir;
+}
+
+bool gui_sd_dir (char *path, size_t size)
+{
+    EnterCriticalSection(&lock);
+    copy_str(path, size, sd_path);
+    LeaveCriticalSection(&lock);
+
+    return *path != 0;
+}
+
+bool gui_machine_moving (void)
+{
+    compute_view(&shown);
+
+    return shown.moving;
+}
+
+void gui_restart (void)
+{
+    restart(NULL);
 }
 
 /* --- Interface --------------------------------------------------------------------------------- */
@@ -1565,6 +1678,16 @@ void gui_set_profile (const char *path, bool given)
     if(!GetFullPathNameA(path, sizeof(profile_path), profile_path, NULL))
         copy_str(profile_path, sizeof(profile_path), path);
     profile_given = given;
+    LeaveCriticalSection(&lock);
+}
+
+void gui_set_sd_dir (const char *path)
+{
+    if(!active)
+        return;
+    EnterCriticalSection(&lock);
+    if(!GetFullPathNameA(path, sizeof(sd_path), sd_path, NULL))
+        sd_path[0] = 0;
     LeaveCriticalSection(&lock);
 }
 

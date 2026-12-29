@@ -657,12 +657,31 @@ adding or removing `tc.macro`.
 The macros in `macros\atc` drive a changer of the "rapid change" kind: each tool
 waits in a rack pocket in its collet nut, and the spindle screws the nut on (M3) or off (M4) over
 the pocket. The installer puts four files in `macros\atc` next to the program: `tc.macro` (the change),
-`P600.macro` (the settings), `P601.macro` (X Y moves) and `P602.macro` (measures a tool fitted by hand). Copy
-them all to `SD` (only with a changer: with `tc.macro` in `SD`, every `M6` goes to it), fill in
-`P600.macro` (machine coordinates), restart the bridge, and set `$675=1` so that `M6 T0` also runs the macro.
-`tc.macro` loads `P600.macro` by itself on the first tool change; after editing it, run `G65 P600`.
-To work without the changer for a while (manual tool changes again), rename `SD\tc.macro` (for
-example to `tc.macro.off`), restart the bridge and reconnect the sender.
+`P600.macro` (the settings), `P601.macro` (X Y moves) and `P602.macro` (measures a tool fitted by hand). A
+tool length sensor is required (`$450`, position in G59.3): every change is checked and measured on it.
+
+**Set it up in the *ATC* tab of the window.** Home the machine, move it from the sender, and press *Grab* to
+copy its position:
+
+- number of pockets, X/Y of the first and last pockets (the others are deduced);
+- Z where the empty spindle just touches the nut waiting in its pocket (the other heights are deduced);
+- X/Y where tools without a pocket are changed by hand;
+- *Torque limiter switch*: on when the switch is wired with the 3D probe; off, tightening goes down to the full travel
+  (`_atc_load_travel`) and nothing is checked at the end;
+- the sensor, once: with any cutter, type what sticks out below the nut (caliper), probe the sensor with it from
+  the sender, press *Grab*. A small error does not matter: it is the same for every tool.
+
+*Apply* writes `SD\P600.macro` (the previous one is kept as `P600.macro.bak`), used from the next tool change.
+The *Tool changer* button then switches the changer on: it copies the macros to `SD`, sets `$675=1` (so that
+`M6 T0` runs the macro too) and restarts the bridge; home again and reconnect the sender. The same button switches it off
+for manual tool changes (`tc.macro` is renamed `tc.macro.off`).
+
+*Advanced* opens the other settings (speeds, waits, retries, heights around the pocket, sensor), with defaults that
+worked on the prototype. The heights are given from the *reference height*: the Z where the empty spindle touches the nut.
+
+All settings are in `SD\P600.macro`, one per line with its explanation. `tc.macro` loads that file by itself on
+the first tool change; after editing it by hand, run `G65 P600`. Without the window (console, Linux), copy the four files to
+`SD`, fill in `P600.macro` and set `$675=1` yourself.
 
 **gSender settings with the changer:** in *Config* > *Tool Changing*, turn **Passthrough on** and choose the
 **Ignore** strategy. Otherwise gSender keeps the `M6` of a program for its own wizard and the changer never
@@ -676,6 +695,9 @@ measure it (`G65 P602`) before using a work zero made with a measured tool.
 - Unloading: the spindle turns in reverse, goes down into the pocket, and rises still turning.
 - Loading: the spindle turns forward and screws the nut on with a probing move that stops on the
   torque limiter switch (wired with the 3D probe), at most `_atc_load_travel` deep.
+- Limiter switch not tripped: the nut was not taken, or is not tight. The tool is looked for on the sensor: none, it is
+  loaded again; one is there, the macro pauses for a check, then measures it again (*Stop if tool not tight*,
+  `_atc_no_trip_pause = 1`). The switch only gives a short pulse: lengthen it with a monostable, or set 0 (message only).
 - Retries: when the check finds no tool after loading, the macro loads again, `_atc_load_retries` times (2);
   `_atc_unload_retries` (0) does the same when a tool is still there after unloading. Then ALARM:50.
   Both need `_atc_check = 1`. Collet nuts wear out: repeated retries are a sign of it.
