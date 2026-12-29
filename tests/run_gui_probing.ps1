@@ -4,9 +4,9 @@
 # (GRBL2MACH_FAKE_WORKPIECE), homes it, then probes edges, corners and the top and compares with
 # where the workpiece is. Close any running GRBL2MACH window first (one window at a time).
 #
-# Usage: powershell -File tests\run_gui_probing.ps1 [-OutDir folder]     (screenshots are saved there)
+# Usage: powershell -File tests\run_gui_probing.ps1 [-Part edges|round|rectangle|all] [-OutDir folder]     (screenshots are saved there)
 
-param([string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
+param([ValidateSet("edges", "round", "rectangle", "all")] [string]$Part = "all", [string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "sim_client.ps1")
@@ -15,7 +15,8 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
 
 # control ids: see gui_win.c and gui_probing.c
 $Tab = 111; $Field = 300; $Category = 320; $Outside = 330; $Inside = 331; $Top = 332; $HandTest = 333; $Start = 334; $Stop = 335; $Zero = 336; $Clear = 337; $Picture = 340
-$F = @{ Down = 0; Clearance = 1; Corner = 2; Search = 3; Inset = 4; Ball = 5; Feed = 6; Slow = 7; BackOff = 8 }
+$F = @{ Diameter = 0; SizeX = 1; SizeY = 2; Down = 3; Clearance = 4; Corner = 5; Search = 6; Inset = 7; Passes = 8; Ball = 9; Feed = 10; Slow = 11; BackOff = 12 }
+$Centers = $Category + 1; $Setup = $Category + 2
 $P = @{ BackLeft = 0; Back = 1; BackRight = 2; Left = 3; Top = 4; Right = 5; FrontLeft = 6; Front = 7; FrontRight = 8 }
 
 function Test-Enabled($w, [int]$id) { [W]::IsWindowEnabled([W]::GetDlgItem($w.H, $id)) }
@@ -27,7 +28,7 @@ function Get-LogText { $f = Get-ChildItem (Join-Path (Split-Path $exe) "logs\*.l
 function Invoke-Cycle($w) {
     $before = [regex]::Matches((Get-LogText), "\[probe\] cycle: .*").Count
     Click $w $Start
-    for ($i = 0; $i -lt 150; $i++) {
+    for ($i = 0; $i -lt 900; $i++) {
         $m = [regex]::Matches((Get-LogText), "\[probe\] cycle: (.*)")
         if ($m.Count -gt $before) { Start-Sleep -Milliseconds 400; return $m[$m.Count - 1].Groups[1].Value.Trim() }
         Start-Sleep -Milliseconds 100
@@ -48,9 +49,9 @@ function Test-Near([double]$a, [double]$b, [double]$tol = 0.006) { [math]::Abs($
 function Get-G54($s) { $m = [regex]::Match((Invoke-Line $s '$#'), "\[G54:([-0-9.]+),([-0-9.]+),([-0-9.]+)"); 1..3 | ForEach-Object { [double]::Parse($m.Groups[$_].Value, $inv) } }
 
 # Bridge and window on a workpiece given in machine mm: x0 y0 x1 y1 top. Homed, page open.
-function Start-Bridge([double[]]$part, [string]$inside = "") {
+function Start-Bridge([double[]]$piece, [string]$inside = "") {
     # controller steps = machine mm * 250 + where homing leaves the machine
-    $v = @(($part[0] * 250 + 1875), ($part[1] * 250 + 1375), ($part[2] * 250 + 1875), ($part[3] * 250 + 1375), ($part[4] * 250 + 875), 250) | ForEach-Object { [int]$_ }
+    $v = @(($piece[0] * 250 + 1875), ($piece[1] * 250 + 1375), ($piece[2] * 250 + 1875), ($piece[3] * 250 + 1375), ($piece[4] * 250 + 875), 250) | ForEach-Object { [int]$_ }
     [Environment]::SetEnvironmentVariable("GRBL2MACH_FAKE_WORKPIECE", ($v -join ",") + $inside)
     Remove-Item $eep, $hand -Force -ErrorAction SilentlyContinue
     Start-Process $exe -ArgumentList "--gui -n -e `"$eep`" -b NUL -s NUL -p $Port -f `"$(Join-Path $OutDir 'fake.log')`" -d `"$sd`" --rnr-in xhome=3low,yhome=3low,zhome=3low,probe=2" -WorkingDirectory $OutDir
@@ -73,6 +74,7 @@ $fakeEnv = @{ GRBL2MACH_FAKE_HOME = "2000,1500,1000,99999999"; GRBL2MACH_FAKE_HO
 foreach ($k in $fakeEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $fakeEnv[$k]) }
 $s = $null; $w = $null
 try {
+    if ($Part -in "edges", "all") {
     "=== window: probing page, block X-200..-120 Y-150..-100, top Z-40, ball 2 mm, probe protection on"
     Start-Bridge @(-200, -150, -120, -100, -40)
     Click $w $Tab; Save-Shot $w "1_fresh"
@@ -83,7 +85,7 @@ try {
     Save-Shot $w "2_held"; $held = Test-Enabled $w $Start
     Remove-Item $hand; Start-Sleep -Milliseconds 600
     Check (-not $held -and (Test-Enabled $w $Start)) "Start on once touched and released, not while it is held"
-    Click $w ($Category + 1); Set-Field $w Feed "1500"; Set-Field $w Slow "300"; Save-Shot $w "3_setup"; Click $w $Category
+    Click $w $Setup; Set-Field $w Feed "1500"; Set-Field $w Slow "300"; Save-Shot $w "3_setup"; Click $w $Category
 
     Move-To $s "X-199.2 Y-149.4"; Move-To $s "Z-35"
     Invoke-Line $s "G0 X" | Out-Null                     # an error of the sender left behind
@@ -161,6 +163,46 @@ try {
     Touch-ByHand; Move-To $s "Z-45"; Stop-Cycle $w $s { param($m) $m[0] -gt -124 }
     Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
     Check ((Get-LogText) -match "clear: Z homed" -and (Invoke-Line $s "G53 G0 X-160") -match "ok") "homing, Z first, clears it too"
+    Stop-Bridge
+    }
+    if ($Part -ne "edges") {
+    # name, picture, shape for the fake controller, its place, size given on the page, start point
+    # (off the centre), depth. The sizes given are wrong on purpose.
+    foreach ($c in @{ N = "Bore"; I = 0; K = ",3"; X = -175, -145; Y = -140, -110; Size = @{ Diameter = "26" }; At = "X-157 Y-127"; Z = -45 },
+                   @{ N = "Boss"; I = 1; K = ",2"; X = -175, -145; Y = -140, -110; Size = @{ Diameter = "32" }; At = "X-158 Y-126.5"; Z = -35 },
+                   @{ N = "Pocket"; I = 2; K = ",1"; X = -200, -120; Y = -150, -100; Size = @{ SizeX = "78"; SizeY = "53"; Passes = "1" }; At = "X-155 Y-122"; Z = -45 },
+                   @{ N = "Block"; I = 3; K = ""; X = -200, -120; Y = -150, -100; Size = @{ SizeX = "80"; SizeY = "50"; Passes = "1" }; At = "X-162 Y-124"; Z = -35 }) {
+        if ($Part -ne "all" -and ($Part -eq "round") -ne ($c.N -in "Bore", "Boss")) { continue }
+        "=== window: centre, $($c.N)"
+        Start-Bridge @($c.X[0], $c.Y[0], $c.X[1], $c.Y[1], -40) $c.K
+        Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+        Click $w $Tab; Click $w $Setup; Set-Field $w Feed "1500"; Set-Field $w Slow "300"; Click $w $Centers; Click $w ($Picture + $c.I)
+        foreach ($k in $c.Size.Keys) { Set-Field $w $k $c.Size[$k] }
+        Touch-ByHand; Move-To $s $c.At; Move-To $s "Z$($c.Z)"; Invoke-GCode $s "G20 G91"; Read-Sim $s | Out-Null
+        $r = Invoke-Cycle $w; $traffic = Read-Sim $s; $m = Get-MPos (Wait-State $s "Idle"); $modes = Invoke-Line $s '$G'
+        $cx = ($c.X[0] + $c.X[1]) / 2; $cy = ($c.Y[0] + $c.Y[1]) / 2
+        $size = [regex]::Match($r, "size ([0-9.]+) x ([0-9.]+)"); $sx = [double]::Parse("0" + $size.Groups[1].Value, $inv); $sy = [double]::Parse("0" + $size.Groups[2].Value, $inv)
+        # round: the sphere touches the wall between two steps, a little beside the exact point
+        $tol = if ($c.N -in "Bore", "Boss") { 0.015 } else { 0.006 }
+        Check ((Test-Near (Get-Result $r X) $cx $tol) -and (Test-Near (Get-Result $r Y) $cy $tol)) "$($c.N): centre $cx $cy ($r)"
+        Check ((Test-Near $sx ($c.X[1] - $c.X[0]) (2 * $tol)) -and (Test-Near $sy ($c.Y[1] - $c.Y[0]) (2 * $tol))) "$($c.N): size $sx x $sy"
+        Check ((Test-Near $m[0] $cx $tol) -and (Test-Near $m[1] $cy $tol) -and (Test-Near $m[2] $c.Z)) "ends at the centre, at the start height"
+        Check ($modes -match "G20" -and $modes -match "G91" -and $traffic -notmatch "(?m)^(ok|error)") "G20 and G91 are back, no ok or error to the sender"
+        Save-Shot $w "c_$($c.N)"
+        Click $w $Zero; Start-Sleep -Milliseconds 300; $g = Get-G54 $s
+        Check ((Test-Near $g[0] $cx $tol) -and (Test-Near $g[1] $cy $tol) -and $g[2] -eq 0) "Set zero: X and Y only (G54 = $g)"
+        if ($c.N -eq "Bore") {
+            Invoke-GCode $s "G21 G90"; Set-Field $w Diameter "1"; Click $w $Start; Start-Sleep -Milliseconds 300
+            Check (([regex]::Matches((Get-LogText), "cycle started")).Count -eq 1) "a diameter out of range is refused"
+        }
+        if ($c.N -eq "Boss") {
+            Invoke-GCode $s "G21 G90"; Set-Field $w Diameter "15"; Touch-ByHand
+            $r = Invoke-Cycle $w; $m = Get-MPos (Wait-State $s "Idle")
+            Check ($r -match "on the way" -and (Test-Near $m[2] $c.Z)) "size far too small: stops on the way down, back up ($r)"
+        }
+        Stop-Bridge
+    }
+    }
 } finally {
     Stop-Bridge
     foreach ($k in $fakeEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $null) }

@@ -37,7 +37,7 @@
                                          board: about 5020 us for 5 ms)
     GRBL2MACH_FAKE_PROBE_Z=<z>           probe triggered at live Z <= <z> steps
     GRBL2MACH_FAKE_PROBE_PIN=<n>         that probe is wired on IN<n> (default: the input the configuration declares)
-    GRBL2MACH_FAKE_WORKPIECE=<x0>,<y0>,<x1>,<y1>,<top>,<r>[,1]   a block (or a pocket with ,1) the main probe,
+    GRBL2MACH_FAKE_WORKPIECE=<x0>,<y0>,<x1>,<y1>,<top>,<r>[,1|2|3]   a block (1: a pocket, 2: a boss, 3: a bore) the main probe,
                                          a ball of radius <r>, touches from the sides and from above (steps)
     GRBL2MACH_FAKE_PROBE_HAND=<file>     the main probe is held by hand as long as this file exists
     GRBL2MACH_FAKE_TOOLSETTER=<n>,<z>    a second probe (toolsetter) on IN<n>, active high, triggered at live Z <= <z>
@@ -48,6 +48,7 @@
 */
 
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -90,7 +91,7 @@ typedef struct {
     uint8_t main_pin, tool_pin;     // physical probes: main probe input (0 = the declared one), toolsetter input
     bool has_tool;
     int32_t tool_z;
-    bool has_part, part_inside;     // workpiece the main probe touches in X, Y and Z
+    bool has_part, part_inside, part_round;     // workpiece the main probe touches in X, Y and Z
     int32_t part[6];                // x0 y0 x1 y1 top ball radius
     const char *hand_file;
     bool hand;                      // the probe is held by hand
@@ -149,6 +150,10 @@ static bool part_touch (fake_t *f)
         return false;
 
     int32_t r = f->part[5], x = f->live[0], y = f->live[1];
+    if(f->part_round) {
+        double d = hypot(x - (f->part[0] + f->part[2]) / 2.0, y - (f->part[1] + f->part[3]) / 2.0), radius = (f->part[2] - f->part[0]) / 2.0;
+        return f->part_inside ? d >= radius - r : d <= radius + r;
+    }
     if(f->part_inside)
         return x <= f->part[0] + r || x >= f->part[2] - r || y <= f->part[1] + r || y >= f->part[3] - r;
 
@@ -648,7 +653,8 @@ rnr_transport_t *rnr_fake_open (const char *log_path)
     if(wp && sscanf(wp, "%ld,%ld,%ld,%ld,%ld,%ld,%ld", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6]) >= 6) {
         for(int i = 0; i < 6; i++)
             f->part[i] = (int32_t)w[i];
-        f->part_inside = w[6] != 0;
+        f->part_inside = w[6] & 1;
+        f->part_round = w[6] & 2;
         f->has_part = true;
     }
     f->hand_file = getenv("GRBL2MACH_FAKE_PROBE_HAND");

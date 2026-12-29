@@ -19,11 +19,17 @@ enum {
     Probe_StillDown
 };
 
+typedef enum { Cycle_Edge, Cycle_Center } probe_kind_t;     // P611.macro, P614.macro
+
 typedef struct {
+    probe_kind_t kind;
     int side_x, side_y;             // -1 left/front, 1 right/back, 0: not probed
     bool inside;                    // pocket: the probe is already down
     bool top;                       // touch the top, after the sides
     bool hand_test;                 // refuse unless the probe was touched by hand
+    float size[2];                  // centre: size in X and Y, about
+    int passes;
+    bool round;
     float down, clearance, corner, search, inset, top_search;
     float ball_x, ball_y, z_travel;
     float feed, slow_feed, back_off;
@@ -45,6 +51,7 @@ typedef struct {
     int result, error;              // of the last one; error: grblHAL code for Probe_MacroError
     bool has[3];                    // axes measured, machine coordinates
     float at[3];
+    float size[2];                  // centre: size in X and Y (round: the diameter)
     unsigned zeros;                 // changes when a work zero has been set
     int wcs;                        // work system in use: 0 = G54 ... 8 = G59.3
 } probe_state_info_t;

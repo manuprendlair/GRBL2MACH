@@ -203,6 +203,8 @@ static void finish (int result)
     for(int i = 0; i < 3; i++)
         if(result == Probe_Done && now.has[i])
             printf(" %c%.3f", 'X' + i, now.at[i]);
+    if(result == Probe_Done && now.size[0] > 0.0f)
+        printf(" size %.3f x %.3f", now.size[0], now.size[1]);
     printf("\n");
     if(opened && (result == Probe_Stopped || result == Probe_MacroError))
         set_down(start_inside ? Probe_DownAsk : Probe_Down, "the probe is still down: only moves up are allowed");
@@ -210,15 +212,16 @@ static void finish (int result)
 
 static void start (const sink_inputs_t *in, bool known)
 {
-    static const char macro[] = "G65 P611";
     const probe_cycle_t c = asked;
+    const bool center = c.kind == Cycle_Center;
     char line[20];
 
     now.result = Probe_NotRun;
     now.error = 0;
-    now.has[0] = c.side_x != 0;
-    now.has[1] = c.side_y != 0;
-    now.has[2] = c.top;
+    now.has[0] = center || c.side_x != 0;
+    now.has[1] = center || c.side_y != 0;
+    now.has[2] = !center && c.top;
+    now.size[0] = now.size[1] = 0.0f;
     opened = false;
 
     if(state_get() != STATE_IDLE || (sys.homed.mask & 0x07) != 0x07 || !known || hal.stream.file)
@@ -234,20 +237,25 @@ static void start (const sink_inputs_t *in, bool known)
     else {
         const float v[] = {
             (float)c.side_x, (float)c.side_y, c.inside ? 1.0f : 0.0f, c.down, c.clearance, c.corner, c.search, c.top ? 1.0f : 0.0f,
-            c.inset, c.top_search, c.ball_x, c.ball_y, c.z_travel, c.feed, c.slow_feed, c.back_off
+            c.inset, c.top_search, c.ball_x, c.ball_y, c.z_travel, c.feed, c.slow_feed, c.back_off,
+            c.size[0], c.size[1], (float)c.passes, c.round ? 1.0f : 0.0f
         };
         for(unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++)
             ngc_param_set((ngc_param_id_t)(PARAM_IN + i), v[i]);
-        for(int i = 0; i < 4; i++)
+        for(int i = 0; i < 6; i++)
             ngc_param_set((ngc_param_id_t)(PARAM_RESULT + i), 0.0f);
         // An old error of the sender would make the macro fail at its first line
         gc_state.last_error = Status_OK;
-        strcpy(line, macro);
+        strcpy(line, center ? "G65 P614" : "G65 P611");
         opened = stopped = ended = false;
         start_inside = c.inside;
         start_z = (float)sys.position[Z_AXIS] / settings.axis[Z_AXIS].steps_per_mm;
         started_at = hal.get_elapsed_ticks();
-        if((now.running = grbl.enqueue_gcode(line)))
+        now.running = grbl.enqueue_gcode(line);
+        if(now.running && center)
+            printf("[probe] cycle started: centre, %s%s, about %.3f x %.3f, %d passes\n", c.round ? "round" : "rectangle", c.inside ? ", inside" : "",
+                    c.size[0], c.size[1], c.passes);
+        else if(now.running)
             printf("[probe] cycle started: side X%d Y%d%s%s\n", c.side_x, c.side_y, c.inside ? ", inside" : "", c.top ? ", top" : "");
         else
             finish(Probe_NotReady);
@@ -281,6 +289,8 @@ static void follow (void)
         for(int i = 0; i < 3; i++)
             if(now.has[i])
                 ngc_param_get((ngc_param_id_t)(PARAM_RESULT + 1 + i), &now.at[i]);
+        for(int i = 0; i < 2; i++)
+            ngc_param_get((ngc_param_id_t)(PARAM_RESULT + 4 + i), &now.size[i]);
         finish((int)(v + 0.5f));
     }
 }
@@ -297,7 +307,7 @@ static void set_zero (void)
         return;
     for(int i = 0; i < 3; i++)
         if(now.has[i])
-            n += snprintf(line + n, sizeof(line) - (size_t)n, "%c%.4f", 'X' + i, (now.at[i] - g92[i] - (i == Z_AXIS ? tool_z : 0.0f)) * unit);
+            n += snprintf(line + n, sizeof(line) - (size_t)n, "%c%.5f", 'X' + i, (now.at[i] - g92[i] - (i == Z_AXIS ? tool_z : 0.0f)) * unit);
     gc_state.last_error = Status_OK;
     if(grbl.enqueue_gcode(line)) {
         now.zeros++;

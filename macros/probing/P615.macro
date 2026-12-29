@@ -1,0 +1,50 @@
+; P615.macro - GRBL2MACH probing: from a centre, touches one side
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; either version 3 of the License, or (at your option) any later version. It is distributed
+; WITHOUT ANY WARRANTY; see <https://www.gnu.org/licenses/>.
+;
+; G65 P615 X Y Z I J R: X Y Z = centre at the start height, machine coordinates, in G21 G90.
+; I J = side (-1, 0 or 1), R = distance of the face from the centre, about. Inputs of P614.macro.
+; #1776 #1777 = machine position at the contact. #1779 = 1, 2 when nothing was touched, 20 when
+; something was touched on the way. Ends at the centre (inside) or at the start height (outside).
+
+#<r> = [#1760 / 2]
+o10 if [#1752 EQ 1]
+  ; inside: back to the centre, fast up to the clearance from the face, then the search
+  G53 G0 X[#24] Y[#25]
+  #<fast> = [#18 - #<r> - #1754]
+  o11 if [#<fast> GT 1]
+    G91
+    G38.3 P0 X[#4 * #<fast>] Y[#5 * #<fast>] F1000
+    o12 if [#5070 EQ 1]
+      ; the face is nearer than expected
+      G0 X[0 - #4 * #1765] Y[0 - #5 * #1765]
+    o12 endif
+    G90
+  o11 else
+    #<fast> = 0
+  o11 endif
+  G65 P612 X[#4] Y[#5] Z0 Q[#18 + #1756 - #<fast>]
+  #<status> = #1779
+  G53 G0 X[#24] Y[#25]
+o10 else
+  ; outside: over the workpiece, down beside it, then the search towards the centre
+  #<xs> = [#24 + #4 * [#18 + #1754 + #<r>]]
+  #<ys> = [#25 + #5 * [#18 + #1754 + #<r>]]
+  G65 P613 X[#<xs>] Y[#<ys>] Z[#26]
+  #<status> = #1779
+  o21 if [#<status> EQ 1]
+    G65 P613 X[#<xs>] Y[#<ys>] Z[#26 - #1753]
+    #<status> = #1779
+  o21 endif
+  o22 if [#<status> EQ 1]
+    G65 P612 X[0 - #4] Y[0 - #5] Z0 Q[#1756]
+    #<status> = #1779
+    G53 G0 X[#<xs>] Y[#<ys>]
+    G53 G0 Z[#26]
+  o22 endif
+o10 endif
+#1779 = #<status>
+M99

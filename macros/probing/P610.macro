@@ -19,4 +19,11 @@
 ; 1: the top is touched once the edge or the corner is known, that far inside it
 #<_probe_top> = 1
 #<_probe_inset> = 5
+
+; ******** CENTRES ********
+; sizes, about: where the probe slows down and starts to search
+#<_probe_diameter> = 30
+#<_probe_size_x> = 60
+#<_probe_size_y> = 40
+#<_probe_passes> = 2
 M99
