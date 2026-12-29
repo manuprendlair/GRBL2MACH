@@ -1,0 +1,59 @@
+; P616.macro - GRBL2MACH probing: outside length or inside width, along X or Y
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; either version 3 of the License, or (at your option) any later version. It is distributed
+; WITHOUT ANY WARRANTY; see <https://www.gnu.org/licenses/>.
+;
+; Started by the Probing tab of the GRBL2MACH window (src/probe_link.c), which sets #1750 or #1751
+; to 1 for the axis to measure, #1766 the length, about, and #1752 #1753 #1754 #1756 #1760 #1761
+; #1763 #1764 #1765 as for P611.macro.
+; Results: #1774 length. #1770: 1 done, 11 12 nothing touched in X, Y, 20 something touched on the way.
+; Start: probe about halfway between the two faces, between them at the depth to touch, or above
+; the workpiece. Ends halfway, at the start height.
+
+#1770 = 0
+#<units> = 20
+o100 if [#<_metric> EQ 1]
+  #<units> = 21
+o100 endif
+#<incremental> = #<_incremental>
+G21 G90
+G4 P0
+#<x> = #<_abs_x>
+#<y> = #<_abs_y>
+#<z0> = #<_abs_z>
+; from the contact to the face: outwards inside, inwards outside
+#<ball> = [[2 * #1752 - 1] * [#1750 * #1760 + #1751 * #1761] / 2]
+
+G65 P615 X[#<x>] Y[#<y>] Z[#<z0>] I[0 - #1750] J[0 - #1751] R[#1766 / 2]
+o110 if [#1779 EQ 1]
+  #<low> = [#1750 * #1776 + #1751 * #1777 - #<ball>]
+  G65 P615 X[#<x>] Y[#<y>] Z[#<z0>] I[#1750] J[#1751] R[#1766 / 2]
+o110 endif
+#<status> = #1779
+o120 if [#<status> EQ 1]
+  #<high> = [#1750 * #1776 + #1751 * #1777 + #<ball>]
+  o130 if [#1750 EQ 1]
+    #<x> = [[#<low> + #<high>] / 2]
+  o130 else
+    #<y> = [[#<low> + #<high>] / 2]
+  o130 endif
+  o140 if [#1752 EQ 1]
+    G53 G0 X[#<x>] Y[#<y>]
+  o140 else
+    G65 P613 X[#<x>] Y[#<y>] Z[#<z0>]
+    #<status> = #1779
+  o140 endif
+  #1774 = [#<high> - #<low>]
+  G4 P0
+o120 elseif [#<status> EQ 2]
+  #<status> = [10 + #1750 + 2 * #1751]
+o120 endif
+
+G[#<units>]
+o510 if [#<incremental> EQ 1]
+  G91
+o510 endif
+#1770 = #<status>
+M99

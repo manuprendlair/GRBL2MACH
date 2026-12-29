@@ -26,4 +26,8 @@
 #<_probe_size_x> = 60
 #<_probe_size_y> = 40
 #<_probe_passes> = 2
+
+; ******** DIMENSIONS ********
+#<_probe_length> = 60
+#<_probe_width> = 20
 M99

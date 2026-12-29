@@ -4,9 +4,9 @@
 # (GRBL2MACH_FAKE_WORKPIECE), homes it, then probes edges, corners and the top and compares with
 # where the workpiece is. Close any running GRBL2MACH window first (one window at a time).
 #
-# Usage: powershell -File tests\run_gui_probing.ps1 [-Part edges|round|rectangle|all] [-OutDir folder]     (screenshots are saved there)
+# Usage: powershell -File tests\run_gui_probing.ps1 [-Part edges|round|rectangle|dimensions|all] [-OutDir folder]     (screenshots are saved there)
 
-param([ValidateSet("edges", "round", "rectangle", "all")] [string]$Part = "all", [string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
+param([ValidateSet("edges", "round", "rectangle", "dimensions", "all")] [string]$Part = "all", [string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "sim_client.ps1")
@@ -15,8 +15,8 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
 
 # control ids: see gui_win.c and gui_probing.c
 $Tab = 111; $Field = 300; $Category = 320; $Outside = 330; $Inside = 331; $Top = 332; $HandTest = 333; $Start = 334; $Stop = 335; $Zero = 336; $Clear = 337; $Picture = 340
-$F = @{ Diameter = 0; SizeX = 1; SizeY = 2; Down = 3; Clearance = 4; Corner = 5; Search = 6; Inset = 7; Passes = 8; Ball = 9; Feed = 10; Slow = 11; BackOff = 12 }
-$Centers = $Category + 1; $Setup = $Category + 2
+$F = @{ Diameter = 0; SizeX = 1; SizeY = 2; Length = 3; Width = 4; Down = 5; Clearance = 6; Corner = 7; Search = 8; Inset = 9; Passes = 10; Ball = 11; Feed = 12; Slow = 13; BackOff = 14 }
+$Centers = $Category + 1; $Dims = $Category + 2; $Setup = $Category + 3; $AlongX = 350; $AlongY = 351; $Touch1 = 352; $Touch2 = 353
 $P = @{ BackLeft = 0; Back = 1; BackRight = 2; Left = 3; Top = 4; Right = 5; FrontLeft = 6; Front = 7; FrontRight = 8 }
 
 function Test-Enabled($w, [int]$id) { [W]::IsWindowEnabled([W]::GetDlgItem($w.H, $id)) }
@@ -25,9 +25,9 @@ function Touch-ByHand { New-Item -ItemType File -Force $hand | Out-Null; Start-S
 function Get-LogText { $f = Get-ChildItem (Join-Path (Split-Path $exe) "logs\*.log") | Sort-Object LastWriteTime | Select-Object -Last 1
     $fs = New-Object IO.FileStream $f.FullName, 'Open', 'Read', 'ReadWrite'; $r = New-Object IO.StreamReader $fs; $t = $r.ReadToEnd(); $r.Close(); $t }
 # Starts the cycle selected; returns the line of the log that says how it ended
-function Invoke-Cycle($w) {
+function Invoke-Cycle($w, [int]$button = $Start) {
     $before = [regex]::Matches((Get-LogText), "\[probe\] cycle: .*").Count
-    Click $w $Start
+    Click $w $button
     for ($i = 0; $i -lt 900; $i++) {
         $m = [regex]::Matches((Get-LogText), "\[probe\] cycle: (.*)")
         if ($m.Count -gt $before) { Start-Sleep -Milliseconds 400; return $m[$m.Count - 1].Groups[1].Value.Trim() }
@@ -165,7 +165,7 @@ try {
     Check ((Get-LogText) -match "clear: Z homed" -and (Invoke-Line $s "G53 G0 X-160") -match "ok") "homing, Z first, clears it too"
     Stop-Bridge
     }
-    if ($Part -ne "edges") {
+    if ($Part -in "round", "rectangle", "all") {
     # name, picture, shape for the fake controller, its place, size given on the page, start point
     # (off the centre), depth. The sizes given are wrong on purpose.
     foreach ($c in @{ N = "Bore"; I = 0; K = ",3"; X = -175, -145; Y = -140, -110; Size = @{ Diameter = "26" }; At = "X-157 Y-127"; Z = -45 },
@@ -202,6 +202,36 @@ try {
         }
         Stop-Bridge
     }
+    }
+    if ($Part -in "dimensions", "all") {
+    "=== window: dimensions, block 80 x 50, right half 10.5 mm lower"
+    Start-Bridge @(-200, -150, -120, -100, -40) ",0,$([int](-50.5 * 250 + 875))"
+    Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+    Click $w $Tab; Click $w $Setup; Set-Field $w Feed "1500"; Set-Field $w Slow "300"; Click $w $Dims
+    Set-Field $w Length "78"; Set-Field $w Down "18"; Touch-ByHand; Move-To $s "X-157 Y-124"; Move-To $s "Z-35"; Invoke-GCode $s "G20 G91"; Read-Sim $s | Out-Null
+    $r = Invoke-Cycle $w; $traffic = Read-Sim $s; $m = Get-MPos (Wait-State $s "Idle"); $modes = Invoke-Line $s '$G'
+    Check ($r -match "length 80\.00[0-3]$" -or $r -match "length 79\.99[7-9]$") "outside length along X: $r"
+    Check ((Test-Near $m[0] -160) -and (Test-Near $m[1] -124) -and (Test-Near $m[2] -35)) "ends halfway, at the start height"
+    Check ($modes -match "G20" -and $modes -match "G91" -and $traffic -notmatch "(?m)^(ok|error)") "G20 and G91 are back, no ok or error to the sender"
+    Save-Shot $w "d_length"
+    $g = Get-G54 $s; [W]::PostMessageA([W]::GetDlgItem($w.H, $Zero), 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 400
+    Check ("$g" -eq "$(Get-G54 $s)") "a length never changes the work zero"
+    Invoke-GCode $s "G21 G90"; Click $w $AlongY; Set-Field $w Length "50"; $r = Invoke-Cycle $w
+    Check ($r -match "length (50\.00[0-3]|49\.99[7-9])$") "outside length along Y: $r"; Save-Shot $w "d_along_y"
+    Click $w ($Picture + 2); Move-To $s "X-180 Y-125"; $r1 = Invoke-Cycle $w $Touch1; Save-Shot $w "d_height1"
+    Move-To $s "X-140 Y-125"; Move-To $s "Z-45"; $r2 = Invoke-Cycle $w $Touch2; Save-Shot $w "d_height2"
+    Check ((Test-Near (Get-Result $r1 Z) -40) -and (Test-Near (Get-Result $r2 Z) -50.5)) "height difference: $r1, $r2"
+    Stop-Bridge
+    "=== window: dimensions, pocket 80 x 50"
+    Start-Bridge @(-200, -150, -120, -100, -40) ",1"
+    Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+    Click $w $Tab; Click $w $Dims; Click $w ($Picture + 1); Click $w $AlongY; Set-Field $w Width "47"; Touch-ByHand
+    Move-To $s "X-150 Y-122"; Move-To $s "Z-45"; $r = Invoke-Cycle $w; $m = Get-MPos (Wait-State $s "Idle"); Save-Shot $w "d_width"
+    Check ($r -match "length (50\.00[0-3]|49\.99[7-9])$") "inside width along Y: $r"
+    Check ((Test-Near $m[0] -150) -and (Test-Near $m[1] -125) -and (Test-Near $m[2] -45)) "ends halfway, nothing moved in Z"
+    Set-Field $w Width "10"; Set-Field $w Search "5"; $r = Invoke-Cycle $w; $m = Get-MPos (Wait-State $s "Idle")
+    Check ($r -match "nothing touched in Y" -and (Test-Near $m[1] -125)) "faces too far: $r, back halfway"
+    Stop-Bridge
     }
 } finally {
     Stop-Bridge

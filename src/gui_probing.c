@@ -27,10 +27,11 @@
 #define SETTINGS_FILE   "P610.macro"
 #define TRAVEL_MARGIN   0.2
 
-enum { Cat_Edges, Cat_Centers, Cat_Setup, Cats };
-enum { F_Diameter, F_SizeX, F_SizeY, F_Down, F_Clearance, F_Corner, F_Search, F_Inset, F_Passes, F_Ball, F_Feed, F_Slow, F_BackOff, F_Fields };
+enum { Cat_Edges, Cat_Centers, Cat_Dims, Cat_Setup, Cats };
+enum { F_Diameter, F_SizeX, F_SizeY, F_Length, F_Width, F_Down, F_Clearance, F_Corner, F_Search, F_Inset, F_Passes, F_Ball, F_Feed, F_Slow, F_BackOff, F_Fields };
 enum { ID_FIELD = ID_PAGE_PROBING, ID_CATEGORY = ID_PAGE_PROBING + 20, ID_OUTSIDE = ID_PAGE_PROBING + 30, ID_INSIDE,
-       ID_TOP, ID_HAND_TEST, ID_START, ID_STOP, ID_ZERO, ID_CLEAR, ID_PICTURE = ID_PAGE_PROBING + 40 };   // + 0..8
+       ID_TOP, ID_HAND_TEST, ID_START, ID_STOP, ID_ZERO, ID_CLEAR, ID_PICTURE = ID_PAGE_PROBING + 40,    // + 0..8
+       ID_ALONG_X = ID_PAGE_PROBING + 50, ID_ALONG_Y, ID_TOUCH_1, ID_TOUCH_2 };
 
 typedef struct {
     const char *setting, *label, *unit;
@@ -41,6 +42,8 @@ static const field_t fields[F_Fields] = {
     [F_Diameter]  = { "_probe_diameter", "Diameter, about", "mm", 2, 500, 30 },
     [F_SizeX]     = { "_probe_size_x", "X size, about", "mm", 2, 1000, 60 },
     [F_SizeY]     = { "_probe_size_y", "Y size, about", "mm", 2, 1000, 40 },
+    [F_Length]    = { "_probe_length", "Length, about", "mm", 2, 1000, 60 },
+    [F_Width]     = { "_probe_width", "Width, about", "mm", 2, 1000, 20 },
     [F_Passes]    = { "_probe_passes", "Passes", "", 1, 5, 2 },
     [F_Down]      = { "_probe_down", "Down from the start height", "mm", 0.5, 100, 10 },
     [F_Clearance] = { "_probe_clearance", "Clearance from the edge", "mm", 1, 50, 5 },
@@ -62,7 +65,9 @@ static const side_t sides[9] = {
 #define TOP_ONLY    4
 enum { Bore, Boss, Pocket, Block, Centers };
 static const char *const center_names[Centers] = { "Bore", "Boss", "Pocket", "Block" };
-static const char *const category_names[Cats] = { "Edges, corners", "Centers", "Probe setup" };
+enum { Outside_Length, Inside_Width, Height_Diff, Dims };
+static const char *const dim_names[Dims] = { "Outside length", "Inside width", "Height difference" };
+static const char *const category_names[Cats] = { "Edges, corners", "Centers", "Dimensions", "Probe setup" };
 static const char *const wcs_names[] = { "G54", "G55", "G56", "G57", "G58", "G59", "G59.1", "G59.2", "G59.3" };
 
 // Layout, in pixels at 96 dpi
@@ -78,15 +83,18 @@ static const char *const wcs_names[] = { "G54", "G55", "G56", "G57", "G58", "G59
 #define CHECK_H     24
 #define RESULT_ROW  22
 
-static HWND page, edits[F_Fields], categories[Cats], pictures[9], btn_outside, btn_inside, chk_top, chk_hand, btn_start, btn_stop, btn_zero, btn_clear;
+static HWND page, edits[F_Fields], categories[Cats], pictures[9], btn_outside, btn_inside, chk_top, chk_hand, btn_start, btn_stop, btn_zero, btn_clear, btn_along[2], btn_touch[2];
 static int row_of[F_Fields];        // row of each field in its column, -1: not shown
-static int category, selected = 6, center = Bore, result_category, page_top, width, height, result_y;
+static int category, selected = 6, center = Bore, dim = Outside_Length, along, result_category, page_top, width, height, result_y;
 static bool visible, loading, inside, top = true, hand_test = true;
 static double ball_x, ball_y, z_travel;     // as calibrated; the ball diameter until then
 static bool info_ok, machine_ok;
 static probe_state_info_t info;
 static atc_machine_t machine;
 static unsigned seen_cycles, seen_zeros;
+static bool have_touch[2];          // height difference: the surfaces already touched
+static double touch_z[2];
+static int touch_index;
 static bool have_result;            // the result of the core belongs to the picture selected
 static char message[240];
 static const char HOME_FIRST[] = "Home the machine first.";    // orange: something to do, not a failure
@@ -128,7 +136,7 @@ static bool same_content (const char *a, const char *b)
 // The cycles always are those of this version; the settings are never replaced
 static bool install_macros (void)
 {
-    static const char *const names[] = { SETTINGS_FILE, "P611.macro", "P612.macro", "P613.macro", "P614.macro", "P615.macro" };
+    static const char *const names[] = { SETTINGS_FILE, "P611.macro", "P612.macro", "P613.macro", "P614.macro", "P615.macro", "P616.macro" };
     static const char *const dirs[] = { "macros\\probing", "..\\macros\\probing" };
     char from[MAX_PATH * 2], to[MAX_PATH * 2];
 
@@ -235,6 +243,17 @@ static bool is_top_only (void)
     return category == Cat_Edges && selected == TOP_ONLY;
 }
 
+// Two cycles of their own, started by Touch 1 and Touch 2
+static bool is_height (void)
+{
+    return category == Cat_Dims && dim == Height_Diff;
+}
+
+static void drop_result (void)
+{
+    have_result = have_touch[0] = have_touch[1] = false;
+}
+
 static bool is_round (void)
 {
     return center == Bore || center == Boss;
@@ -243,7 +262,7 @@ static bool is_round (void)
 // The probe is put in the hole by hand, at the depth to touch
 static bool starts_inside (void)
 {
-    return category == Cat_Centers ? center == Bore || center == Pocket : inside && !is_top_only();
+    return category == Cat_Centers ? center == Bore || center == Pocket : category == Cat_Dims ? dim == Inside_Width : inside && !is_top_only();
 }
 
 static bool field_used (int field)
@@ -260,9 +279,19 @@ static bool field_used (int field)
         case F_Passes: return true;
         default: return false;
     }
+    if(category == Cat_Dims) switch(field) {
+        case F_Length:
+        case F_Down:
+        case F_Clearance: return dim == Outside_Length;
+        case F_Width: return dim == Inside_Width;
+        case F_Search: return true;
+        default: return false;
+    }
     if(category != Cat_Edges)
         return false;
     switch(field) {
+        case F_Length:
+        case F_Width:
         case F_Diameter:
         case F_SizeX:
         case F_SizeY:
@@ -280,14 +309,18 @@ static bool field_used (int field)
 static bool start_cycle (void)
 {
     static const side_t no_side = { 0, 0, "" };
-    const bool centers = category == Cat_Centers;
-    const side_t *s = centers ? &no_side : &sides[selected];
+    const bool centers = category == Cat_Centers, height_diff = is_height(), length = category == Cat_Dims && !height_diff;
+    const side_t *s = category != Cat_Edges ? &no_side : &sides[selected];
     double v[F_Fields];
     char text[200];
     probe_cycle_t c = { .side_x = s->x, .side_y = s->y, .inside = starts_inside(), .hand_test = hand_test };
 
-    c.kind = centers ? Cycle_Center : Cycle_Edge;
-    c.top = !centers && (is_top_only() || (top && !c.inside));
+    c.kind = centers ? Cycle_Center : length ? Cycle_Length : Cycle_Edge;
+    c.top = height_diff || (category == Cat_Edges && (is_top_only() || (top && !c.inside)));
+    if(length) {
+        c.side_x = along == 0;
+        c.side_y = along == 1;
+    }
     for(int i = 0; i < F_Fields; i++)
         if(!take(i, &v[i])) {
             if(field_used(i) || i >= F_Ball) {
@@ -305,7 +338,8 @@ static bool start_cycle (void)
         return refuse(-1, "The machine must be at rest.");
 
     double r = v[F_Ball] / 2;
-    if(!is_top_only() && !c.inside && v[F_Search] <= v[F_Clearance] + r)
+    const bool beside = !c.inside && !is_top_only() && !height_diff;     // goes down beside the workpiece
+    if(beside && v[F_Search] <= v[F_Clearance] + r)
         return refuse(F_Search, "Search distance: it must be longer than the clearance, or the probe never reaches the edge.");
     const int side[2] = { s->x, s->y };
     for(int a = 0; a < 2 && !is_top_only(); a++) {
@@ -318,15 +352,19 @@ static bool start_cycle (void)
             return refuse(-1, text);
         }
     }
-    if(centers) {
-        c.round = is_round();
-        c.size[0] = (float)v[c.round ? F_Diameter : F_SizeX];
-        c.size[1] = (float)v[c.round ? F_Diameter : F_SizeY];
+    if(centers || length) {
+        const int first = length ? (dim == Outside_Length ? F_Length : F_Width) : is_round() ? F_Diameter : F_SizeX;
+        const double size[2] = { v[first], length ? v[first] : is_round() ? v[F_Diameter] : v[F_SizeY] };
+        c.round = centers && is_round();
+        c.size[0] = (float)size[0];
+        c.size[1] = (float)(length ? 0 : size[1]);
         c.passes = (int)lround(v[F_Passes]);
-        if(c.inside && fmin(c.size[0], c.size[1]) <= 2 * r + 1)
-            return refuse(c.round ? F_Diameter : F_SizeX, "The probe ball does not fit in this hole.");
+        if(c.inside && fmin(size[0], size[1]) <= 2 * r + 1)
+            return refuse(first, "The probe ball does not fit in there.");
         for(int a = 0; a < 2; a++) {
-            double reach = c.size[a] / 2 + (c.inside ? v[F_Search] : v[F_Clearance] + r);
+            if(length && a != along)
+                continue;
+            double reach = size[a] / 2 + (c.inside ? v[F_Search] : v[F_Clearance] + r);
             if(machine.pos[a] - reach < machine.min[a] + TRAVEL_MARGIN || machine.pos[a] + reach > machine.max[a] - TRAVEL_MARGIN) {
                 snprintf(text, sizeof(text), "Too close to the end of the travel in %c: reduce the %s.", 'X' + a, c.inside ? "search distance" : "clearance");
                 return refuse(-1, text);
@@ -334,7 +372,7 @@ static bool start_cycle (void)
         }
     }
     double room = machine.pos[2] - machine.min[2] - TRAVEL_MARGIN;
-    if(!is_top_only() && !c.inside && v[F_Down] > room) {
+    if(beside && v[F_Down] > room) {
         snprintf(text, sizeof(text), "Only %.1f mm left below the probe before the end of the travel in Z.", fmax(room, 0));
         return refuse(F_Down, text);
     }
@@ -356,7 +394,11 @@ static bool start_cycle (void)
     c.feed = (float)v[F_Feed];
     c.slow_feed = (float)v[F_Slow];
     c.back_off = (float)v[F_BackOff];
-    have_result = false;
+    if(height_diff) {
+        have_touch[touch_index] = false;
+        have_result = have_touch[!touch_index];
+    } else
+        drop_result();
     result_category = category;
     say(Msg_Info, "Probing...");
     probe_link_start(&c);
@@ -371,11 +413,17 @@ static void show_outcome (void)
     switch(info.result) {
         case Probe_Done:
             have_result = true;
-            say(Msg_Good, "Done. The work zero has not changed.");
+            if(is_height()) {
+                have_touch[touch_index] = true;
+                touch_z[touch_index] = info.at[2];
+            }
+            say(Msg_Good, is_height() && !have_touch[!touch_index] ? (touch_index ? "Surface 2 measured. Now move the probe above surface 1." :
+                                                                                    "Surface 1 measured. Now move the probe above surface 2.") :
+                          "Done. The work zero has not changed.");
             break;
-        case Probe_NoX: say(Msg_Bad, result_category == Cat_Centers ? "Nothing touched in X: check the start point, the size and the search distance." :
+        case Probe_NoX: say(Msg_Bad, result_category != Cat_Edges ? "Nothing touched in X: check the start point, the size and the search distance." :
                                      "Nothing touched in X: check the start point and the search distance."); break;
-        case Probe_NoY: say(Msg_Bad, result_category == Cat_Centers ? "Nothing touched in Y: check the start point, the size and the search distance." :
+        case Probe_NoY: say(Msg_Bad, result_category != Cat_Edges ? "Nothing touched in Y: check the start point, the size and the search distance." :
                                      "Nothing touched in Y: check the start point and the search distance."); break;
         case Probe_NoZ: say(Msg_Bad, "Nothing touched in Z: start closer to the top of the workpiece."); break;
         case Probe_Obstacle: say(Msg_Bad, "The probe touched something on its way: check the start point and the clearance."); break;
@@ -419,31 +467,44 @@ void probing_page_command (int id, int code)
         return;
     if(id >= ID_CATEGORY && id < ID_CATEGORY + Cats) {
         if(id - ID_CATEGORY != category && id - ID_CATEGORY != Cat_Setup && id - ID_CATEGORY != result_category)
-            have_result = false;
+            drop_result();
         category = id - ID_CATEGORY;
         say(Msg_Info, "");
     } else if(id >= ID_PICTURE && id < ID_PICTURE + 9) {
         if(category == Cat_Centers)
             center = id - ID_PICTURE;
+        else if(category == Cat_Dims)
+            dim = id - ID_PICTURE;
         else
             selected = id - ID_PICTURE;
-        have_result = false;
+        drop_result();
         say(Msg_Info, "");
     } else switch(id) {
         case ID_OUTSIDE:
         case ID_INSIDE:
             inside = id == ID_INSIDE;
-            have_result = false;
+            drop_result();
             say(Msg_Info, "");
             break;
         case ID_TOP:
             top = !top;
-            have_result = false;
+            drop_result();
             save_settings();
             break;
         case ID_HAND_TEST:
             hand_test = !hand_test;
             save_settings();
+            break;
+        case ID_ALONG_X:
+        case ID_ALONG_Y:
+            along = id - ID_ALONG_X;
+            drop_result();
+            say(Msg_Info, "");
+            break;
+        case ID_TOUCH_1:
+        case ID_TOUCH_2:
+            touch_index = id - ID_TOUCH_1;
+            start_cycle();
             break;
         case ID_START: start_cycle(); break;
         case ID_STOP: probe_link_stop(); break;
@@ -578,14 +639,75 @@ static void draw_center (int kind, COLORREF back)
     pic_circle(60, 45, 5, dot, ring, 1);
 }
 
+// On the picture as drawn along X, or turned to go along Y
+static bool dim_turned;
+
+static void dim_box (double x, double y, double w, double h, COLORREF col)
+{
+    if(dim_turned)
+        pic_box(60 + (y - 45) * 0.74, 45 - (x + w - 60) * 0.74, h * 0.74, w * 0.74, col);
+    else
+        pic_box(x, y, w, h, col);
+}
+
+static void dim_arrow (double x1, double y1, double x2, double y2, COLORREF col)
+{
+    if(dim_turned)
+        pic_arrow(60 + (y1 - 45) * 0.74, 45 - (x1 - 60) * 0.74, 60 + (y2 - 45) * 0.74, 45 - (x2 - 60) * 0.74, col);
+    else
+        pic_arrow(x1, y1, x2, y2, col);
+}
+
+static void draw_dim (int kind)
+{
+    const palette_t *p = gui_palette();
+    const COLORREF stock = p->dark ? RGB(107, 114, 128) : RGB(156, 163, 175), dot = RGB(52, 209, 122), ring = RGB(11, 61, 32), blue = p->accent, amber = p->warn;
+    double dot_y = 48;
+
+    if(kind == Height_Diff) {       // seen from the front
+        pic_box(8, 40, 52, 46, stock);
+        pic_box(60, 66, 52, 20, stock);
+        pic_box(60, 39, 48, 2, amber);
+        pic_arrow(100, 53, 100, 40, amber);
+        pic_arrow(100, 53, 100, 66, amber);
+        pic_arrow(34, 12, 34, 38, blue);
+        pic_arrow(78, 12, 78, 64, blue);
+        pic_text(20, 20, 13, blue, "1");
+        pic_text(92, 20, 13, blue, "2");
+        return;
+    }
+    dim_turned = along == 1;
+    if(kind == Outside_Length) {
+        dim_box(30, 28, 60, 40, stock);
+        dim_box(29, 8, 2, 20, amber);
+        dim_box(89, 8, 2, 20, amber);
+        dim_arrow(60, 14, 32, 14, amber);
+        dim_arrow(60, 14, 88, 14, amber);
+        dim_arrow(4, 48, 28, 48, blue);
+        dim_arrow(116, 48, 92, 48, blue);
+    } else {
+        dot_y = 54;
+        dim_box(5, 24, 24, 60, stock);
+        dim_box(91, 24, 24, 60, stock);
+        dim_arrow(60, 12, 30, 12, amber);
+        dim_arrow(60, 12, 90, 12, amber);
+        dim_arrow(60, 54, 31, 54, blue);
+        dim_arrow(60, 54, 89, 54, blue);
+    }
+    if(dim_turned)
+        pic_circle(60 + (dot_y - 45) * 0.74, 45, 5, dot, ring, 1);
+    else
+        pic_circle(60, dot_y, 5, dot, ring, 1);
+}
+
 static void draw_picture_button (const DRAWITEMSTRUCT *di, int index)
 {
     const palette_t *p = gui_palette();
     RECT r = di->rcItem;
     int w = r.right - r.left, h = r.bottom - r.top, pad = gui_px(6), label = gui_px(20), over = 4;
     int iw = w - 2 * pad, ih = h - 2 * pad - label;
-    const bool centers = category == Cat_Centers;
-    bool on = index == (centers ? center : selected), focus = (di->itemState & ODS_FOCUS) && !(di->itemState & ODS_NOFOCUSRECT);
+    const bool centers = category == Cat_Centers, dims = category == Cat_Dims;
+    bool on = index == (centers ? center : dims ? dim : selected), focus = (di->itemState & ODS_FOCUS) && !(di->itemState & ODS_NOFOCUSRECT);
     COLORREF back = on ? (p->dark ? RGB(38, 53, 80) : RGB(219, 234, 254)) : di->itemState & ODS_SELECTED ? p->surface_down : p->surface;
 
     gui_fill(di->hDC, r.left, r.top, w, h, on || focus ? p->accent : p->line);
@@ -605,6 +727,8 @@ static void draw_picture_button (const DRAWITEMSTRUCT *di, int index)
     pic_y = (ih * over - 90 * pic_scale) / 2;
     if(centers)
         draw_center(index, back);
+    else if(dims)
+        draw_dim(index);
     else
         draw_picture(&sides[index], inside && index != TOP_ONLY, top, back);
     SetStretchBltMode(di->hDC, HALFTONE);
@@ -614,7 +738,7 @@ static void draw_picture_button (const DRAWITEMSTRUCT *di, int index)
     DeleteObject(bmp);
     DeleteDC(dc);
     SetBkMode(di->hDC, TRANSPARENT);
-    gui_text(di->hDC, false, p->text, centers ? center_names[index % Centers] : sides[index].name, r.left, r.bottom - pad - label + gui_px(2), w, label, DT_CENTER);
+    gui_text(di->hDC, false, p->text, centers ? center_names[index % Centers] : dims ? dim_names[index % Dims] : sides[index].name, r.left, r.bottom - pad - label + gui_px(2), w, label, DT_CENTER);
 }
 
 static void draw_check (const DRAWITEMSTRUCT *di, bool on, const char *text)
@@ -660,7 +784,7 @@ bool probing_page_draw (const DRAWITEMSTRUCT *di)
 bool probing_page_accent (int id)
 {
     return id == ID_CATEGORY + category || (id == ID_OUTSIDE && !inside) || (id == ID_INSIDE && inside) ||
-           (id == ID_START && IsWindowEnabled(btn_start));
+           id == ID_ALONG_X + along || (id == ID_START && IsWindowEnabled(btn_start));
 }
 
 /* --- Page --------------------------------------------------------------------------------------- */
@@ -692,18 +816,42 @@ static int rows_y (void)
     return column_y() + gui_px(category != Cat_Setup ? TITLE_H + HINT_H + 4 : TITLE_H + 4);
 }
 
-// Lines of the result: the axes measured, then the sizes of a centre
-static int result_rows (void)
-{
-    int n = info.has[0] + info.has[1] + info.has[2];
+typedef struct { const char *name; double value; } line_t;
 
-    return result_category == Cat_Centers ? n + (is_round() ? 1 : 2) : n;
+static int result_lines (line_t lines[5])
+{
+    static const char *const axes[2][3] = { { "X", "Y", "Z" }, { "Center X", "Center Y", "" } };
+    int n = 0;
+
+    if(is_height()) {
+        for(int i = 0; i < 2; i++)
+            if(have_touch[i])
+                lines[n++] = (line_t){ i ? "Surface 2" : "Surface 1", touch_z[i] };
+        if(n == 2)
+            lines[n++] = (line_t){ "Difference", fabs(touch_z[0] - touch_z[1]) };
+        return n;
+    }
+    if(category == Cat_Dims) {
+        lines[n++] = (line_t){ dim == Outside_Length ? "Length" : "Width", info.size[0] };
+        return n;
+    }
+    for(int i = 0; i < 3; i++)
+        if(info.has[i])
+            lines[n++] = (line_t){ axes[category == Cat_Centers][i], info.at[i] };
+    if(category == Cat_Centers) {
+        lines[n++] = (line_t){ is_round() ? "Diameter" : "X size", info.size[0] };
+        if(!is_round())
+            lines[n++] = (line_t){ "Y size", info.size[1] };
+    }
+
+    return n;
 }
 
 // Places the controls of the category and the picture selected
 static void arrange (void)
 {
-    bool edges = category == Cat_Edges, cycles = category != Cat_Setup;
+    bool edges = category == Cat_Edges, dims = category == Cat_Dims, cycles = category != Cat_Setup, height_diff = is_height();
+    line_t lines[5];
     int show = visible ? SW_SHOW : SW_HIDE, x0 = gui_px(MARGIN), lw = left_w(), rx = right_x(), text_h = gui_px(17), rows = 0;
 
     for(int i = 0; i < Cats; i++) {
@@ -714,8 +862,12 @@ static void arrange (void)
     MoveWindow(btn_inside, x0 + gui_px(88), column_y(), gui_px(80), gui_px(26), TRUE);
     ShowWindow(btn_outside, edges ? show : SW_HIDE);
     ShowWindow(btn_inside, edges ? show : SW_HIDE);
-    int cols = edges ? 3 : 2, shown = edges ? 9 : cycles ? Centers : 0;
-    int gy = column_y() + (edges ? gui_px(34) : 0), gap = gui_px(GAP), cw = (lw - (cols - 1) * gap) / cols;
+    for(int i = 0; i < 2; i++) {
+        MoveWindow(btn_along[i], x0 + i * gui_px(88), column_y(), gui_px(80), gui_px(26), TRUE);
+        ShowWindow(btn_along[i], dims && !height_diff ? show : SW_HIDE);
+    }
+    int cols = edges ? 3 : 2, shown = edges ? 9 : dims ? Dims : cycles ? Centers : 0;
+    int gy = column_y() + (edges || dims ? gui_px(34) : 0), gap = gui_px(GAP), cw = (lw - (cols - 1) * gap) / cols;
     int ch = (height - gui_px(ATC_FOOTER_H + 6) - gy - (cols - 1) * gap) / cols;
     if(ch > cw)
         ch = cw;
@@ -748,22 +900,28 @@ static void arrange (void)
     InvalidateRect(chk_top, NULL, FALSE);
     InvalidateRect(chk_hand, NULL, FALSE);
 
+    for(int i = 0; i < 2; i++) {
+        MoveWindow(btn_touch[i], rx + i * gui_px(108), below + gui_px(8), gui_px(100), gui_px(30), TRUE);
+        ShowWindow(btn_touch[i], height_diff ? show : SW_HIDE);
+    }
+    if(height_diff)
+        below += gui_px(8 + 30 + 4);
     result_y = below + gui_px(8);
-    int measured = result_rows();
+    int measured = result_lines(lines);
     MoveWindow(btn_zero, rx + gui_px(24 + 16), result_y + gui_px(8 + TITLE_H + 4) + measured * gui_px(RESULT_ROW), gui_px(200), gui_px(28), TRUE);
-    ShowWindow(btn_zero, cycles && have_result ? show : SW_HIDE);
+    ShowWindow(btn_zero, cycles && !dims && have_result ? show : SW_HIDE);
 
     int by = height - gui_px(ATC_FOOTER_H) + gui_px((ATC_FOOTER_H - 30) / 2), bx = x0 + gui_px(hand_test ? 186 : 0);
     MoveWindow(btn_start, bx, by, gui_px(100), gui_px(30), TRUE);
     MoveWindow(btn_stop, bx + gui_px(108), by, gui_px(80), gui_px(30), TRUE);
-    ShowWindow(btn_start, cycles ? show : SW_HIDE);
+    ShowWindow(btn_start, cycles && !height_diff ? show : SW_HIDE);
     ShowWindow(btn_stop, cycles ? show : SW_HIDE);
     // Far from Stop: a double click there must not release the machine
     MoveWindow(btn_clear, width - gui_px(MARGIN + CLEAR_W), by, gui_px(CLEAR_W), gui_px(30), TRUE);
     ShowWindow(btn_clear, info_ok && info.down ? show : SW_HIDE);
 
-    HWND toggles[] = { categories[0], categories[1], categories[2], btn_outside, btn_inside };
-    for(int i = 0; i < Cats + 2; i++)
+    HWND toggles[] = { categories[0], categories[1], categories[2], categories[3], btn_outside, btn_inside, btn_along[0], btn_along[1] };
+    for(int i = 0; i < (int)(sizeof(toggles) / sizeof(toggles[0])); i++)
         InvalidateRect(toggles[i], NULL, FALSE);
     update_controls();
     redraw();
@@ -774,7 +932,10 @@ static void update_controls (void)
     char axes[16], text[60], old[60];
     bool ready = machine_ok && machine.idle && machine.homed, running = info_ok && info.running;
 
-    EnableWindow(btn_start, ready && info_ok && !running && !info.down && !info.touching && !needs_test());
+    bool can_start = ready && info_ok && !running && !info.down && !info.touching && !needs_test();
+    EnableWindow(btn_start, can_start);
+    EnableWindow(btn_touch[0], can_start);
+    EnableWindow(btn_touch[1], can_start);
     EnableWindow(btn_stop, running);
     EnableWindow(btn_zero, ready && have_result && !running);
     axes_text(axes, sizeof(axes));
@@ -788,16 +949,19 @@ void probing_page_paint (HDC dc)
 {
     const palette_t *p = gui_palette();
     int lw = left_w(), rx = right_x();
-    bool cycles = category != Cat_Setup, centers = category == Cat_Centers;
+    bool cycles = category != Cat_Setup, centers = category == Cat_Centers, dims = category == Cat_Dims;
     int x = cycles ? rx : gui_px(MARGIN);
 
-    gui_text(dc, true, p->text, centers ? center_names[center] : cycles ? sides[selected].name : "3D probe, for all cycles", x, column_y(), lw, gui_px(TITLE_H), 0);
+    gui_text(dc, true, p->text, centers ? center_names[center] : dims ? dim_names[dim] : cycles ? sides[selected].name : "3D probe, for all cycles", x, column_y(), lw, gui_px(TITLE_H), 0);
     if(cycles) {
         RECT r = { rx, column_y() + gui_px(TITLE_H), rx + lw, column_y() + gui_px(TITLE_H + HINT_H) };
         SelectObject(dc, gui_font(false));
         SetTextColor(dc, p->muted);
         DrawTextA(dc, centers ? (starts_inside() ? "Before Start: put the probe in the hole, roughly centered, already down at the depth to touch." :
                                  "Before Start: put the probe above the middle of the workpiece, about 5 mm over it.") :
+                      dims ? (is_height() ? "Put the probe above surface 1, a few mm over it, and touch it. Then the same for surface 2." :
+                              starts_inside() ? "Before Start: put the probe between the two faces, already down at the depth to touch." :
+                              "Before Start: put the probe above the middle of the workpiece, about 5 mm over it.") :
                       starts_inside() ? "Before Start: put the probe in the pocket, near the green dot, already down at the depth to touch." :
                       "Before Start: put the probe above the green dot, about 5 mm over the workpiece.", -1, &r, DT_WORDBREAK | DT_NOPREFIX);
     }
@@ -814,27 +978,19 @@ void probing_page_paint (HDC dc)
 
     if(cycles && have_result) {
         const COLORREF amber = p->warn;
-        int bx = rx + gui_px(24), bw = lw - gui_px(24), y = result_y + gui_px(8), rows = result_rows();
+        line_t lines[5];
+        int bx = rx + gui_px(24), bw = lw - gui_px(24), y = result_y + gui_px(8), rows = result_lines(lines);
+        int h = gui_px(8 + TITLE_H + 4 + (dims ? 4 : 28 + 10)) + rows * gui_px(RESULT_ROW);     // room for the button
         char text[40];
-        gui_fill(dc, bx, result_y, bw, gui_px(8 + TITLE_H + 4 + 28 + 10) + rows * gui_px(RESULT_ROW), p->dark ? RGB(43, 38, 24) : RGB(255, 247, 224));
-        gui_fill(dc, bx, result_y, gui_px(4), gui_px(8 + TITLE_H + 4 + 28 + 10) + rows * gui_px(RESULT_ROW), amber);
+        gui_fill(dc, bx, result_y, bw, h, p->dark ? RGB(43, 38, 24) : RGB(255, 247, 224));
+        gui_fill(dc, bx, result_y, gui_px(4), h, amber);
         gui_text(dc, true, amber, "Result", bx + gui_px(16), y, gui_px(100), gui_px(TITLE_H), 0);
-        gui_text(dc, false, p->muted, "machine position, mm", bx + gui_px(16), y, bw - gui_px(28), gui_px(TITLE_H), DT_RIGHT);
+        gui_text(dc, false, p->muted, dims && !is_height() ? "mm" : "machine position, mm", bx + gui_px(16), y, bw - gui_px(28), gui_px(TITLE_H), DT_RIGHT);
         y += gui_px(TITLE_H);
-        for(int i = 0; i < 3; i++) {
-            if(!info.has[i])
-                continue;
-            snprintf(text, sizeof(text), centers ? "Center %c" : "%c", 'X' + i);
-            gui_text(dc, false, p->text, text, bx + gui_px(16), y, gui_px(100), gui_px(RESULT_ROW), 0);
-            snprintf(text, sizeof(text), "%.3f", info.at[i]);
+        for(int i = 0; i < rows; i++, y += gui_px(RESULT_ROW)) {
+            gui_text(dc, false, p->text, lines[i].name, bx + gui_px(16), y, gui_px(100), gui_px(RESULT_ROW), 0);
+            snprintf(text, sizeof(text), "%.3f", lines[i].value);
             gui_text(dc, true, amber, text, bx + gui_px(60), y, bw - gui_px(72), gui_px(RESULT_ROW), DT_RIGHT);
-            y += gui_px(RESULT_ROW);
-        }
-        for(int i = 0; centers && i < (is_round() ? 1 : 2); i++) {
-            gui_text(dc, false, p->text, is_round() ? "Diameter" : i ? "Y size" : "X size", bx + gui_px(16), y, gui_px(100), gui_px(RESULT_ROW), 0);
-            snprintf(text, sizeof(text), "%.3f", info.size[i]);
-            gui_text(dc, true, amber, text, bx + gui_px(60), y, bw - gui_px(72), gui_px(RESULT_ROW), DT_RIGHT);
-            y += gui_px(RESULT_ROW);
         }
     }
 
@@ -899,7 +1055,7 @@ void probing_page_timer (void)
     if(mok)
         machine = m;
     if(have_result && machine_ok && !machine.homed)
-        have_result = false;        // the machine position means nothing any more
+        drop_result();        // the machine position means nothing any more
     if(info.cycles != seen_cycles) {
         seen_cycles = info.cycles;
         show_outcome();
@@ -936,6 +1092,10 @@ void probing_page_create (HWND parent)
     btn_zero = atc_button("Set zero", ID_ZERO);
     btn_start = atc_button("Start", ID_START);
     btn_stop = atc_button("Stop", ID_STOP);
+    btn_along[0] = atc_button("Along X", ID_ALONG_X);
+    btn_along[1] = atc_button("Along Y", ID_ALONG_Y);
+    btn_touch[0] = atc_button("Touch 1", ID_TOUCH_1);
+    btn_touch[1] = atc_button("Touch 2", ID_TOUCH_2);
     btn_clear = atc_button("The probe is clear", ID_CLEAR);
 }
 
@@ -950,7 +1110,8 @@ void probing_page_show (bool show)
             seen_zeros = info.zeros;
         }
         machine_ok = atc_link_get(&machine);
-        have_result = have_result && info_ok && machine_ok && machine.homed;
+        if(!info_ok || !machine_ok || !machine.homed)
+            drop_result();
     }
     visible = show;
     arrange();

@@ -203,8 +203,10 @@ static void finish (int result)
     for(int i = 0; i < 3; i++)
         if(result == Probe_Done && now.has[i])
             printf(" %c%.3f", 'X' + i, now.at[i]);
-    if(result == Probe_Done && now.size[0] > 0.0f)
+    if(result == Probe_Done && now.size[1] > 0.0f)
         printf(" size %.3f x %.3f", now.size[0], now.size[1]);
+    else if(result == Probe_Done && now.size[0] > 0.0f)
+        printf(" length %.3f", now.size[0]);
     printf("\n");
     if(opened && (result == Probe_Stopped || result == Probe_MacroError))
         set_down(start_inside ? Probe_DownAsk : Probe_Down, "the probe is still down: only moves up are allowed");
@@ -213,14 +215,14 @@ static void finish (int result)
 static void start (const sink_inputs_t *in, bool known)
 {
     const probe_cycle_t c = asked;
-    const bool center = c.kind == Cycle_Center;
+    const bool center = c.kind == Cycle_Center, edge = c.kind == Cycle_Edge;
     char line[20];
 
     now.result = Probe_NotRun;
     now.error = 0;
-    now.has[0] = center || c.side_x != 0;
-    now.has[1] = center || c.side_y != 0;
-    now.has[2] = !center && c.top;
+    now.has[0] = center || (edge && c.side_x != 0);
+    now.has[1] = center || (edge && c.side_y != 0);
+    now.has[2] = edge && c.top;
     now.size[0] = now.size[1] = 0.0f;
     opened = false;
 
@@ -246,7 +248,7 @@ static void start (const sink_inputs_t *in, bool known)
             ngc_param_set((ngc_param_id_t)(PARAM_RESULT + i), 0.0f);
         // An old error of the sender would make the macro fail at its first line
         gc_state.last_error = Status_OK;
-        strcpy(line, center ? "G65 P614" : "G65 P611");
+        strcpy(line, center ? "G65 P614" : edge ? "G65 P611" : "G65 P616");
         opened = stopped = ended = false;
         start_inside = c.inside;
         start_z = (float)sys.position[Z_AXIS] / settings.axis[Z_AXIS].steps_per_mm;
@@ -255,6 +257,8 @@ static void start (const sink_inputs_t *in, bool known)
         if(now.running && center)
             printf("[probe] cycle started: centre, %s%s, about %.3f x %.3f, %d passes\n", c.round ? "round" : "rectangle", c.inside ? ", inside" : "",
                     c.size[0], c.size[1], c.passes);
+        else if(now.running && !edge)
+            printf("[probe] cycle started: length in %c%s, about %.3f\n", c.side_x ? 'X' : 'Y', c.inside ? ", inside" : "", c.size[0]);
         else if(now.running)
             printf("[probe] cycle started: side X%d Y%d%s%s\n", c.side_x, c.side_y, c.inside ? ", inside" : "", c.top ? ", top" : "");
         else
@@ -303,7 +307,7 @@ static void set_zero (void)
     float unit = gc_state.modal.units_imperial ? 1.0f / 25.4f : 1.0f;
     int n = snprintf(line, sizeof(line), "G10 L2 P0");
 
-    if(now.result != Probe_Done || now.running)
+    if(now.result != Probe_Done || now.running || !(now.has[0] || now.has[1] || now.has[2]))
         return;
     for(int i = 0; i < 3; i++)
         if(now.has[i])
