@@ -1177,6 +1177,7 @@ function Test-SdCard {
     try {
         Invoke-Line $s '$X' | Out-Null
         $info = Invoke-Line $s '$I'
+        $mount = Invoke-Line $s '$FM'
         $list = Invoke-Line $s '$F'; "  `$F: " + ($list -replace "\r?\n", " | ")
         Invoke-Line $s '$F=/prog.nc' | Out-Null
         Start-Sleep -Milliseconds 500
@@ -1203,6 +1204,7 @@ function Test-SdCard {
         $desc = Invoke-Line $s '$EA'
     } finally { Stop-Sim $s }
     Check ($info -match "ATC=1") "`$I reports ATC=1 when tc.macro is on the card"
+    Check ($mount -match "ok" -and $mount -notmatch "error") "`$FM (sent by gSender) is accepted: the card is always mounted"
     Check ($list -match "prog\.nc" -and $list -match "tc\.macro") "`$F lists the card's files"
     Check ($p1[0] -eq 2) "`$F=/prog.nc ran the file (X=$($p1[0]))"
     Check ($p2[0] -eq 3) "G65 P100 D1 ran P100.macro, D read as #7 (X=$($p2[0]))"

@@ -317,6 +317,12 @@ FLASHMEM static bool fs_getfree (vfs_free_t *free)
 */
 }
 
+// $FM, mount the SD card, which a sender may send first (gSender does): the folder is always mounted
+static status_code_t cmd_mount (sys_state_t state, char *args)
+{
+    return Status_OK;
+}
+
 FLASHMEM bool fs_posix_mount (const char *path, const char *dir)
 {
     PROGMEM static const vfs_t fs = {
@@ -357,6 +363,16 @@ FLASHMEM bool fs_posix_mount (const char *path, const char *dir)
             }
         }
     }
+
+    PROGMEM static const sys_command_t command_list[] = {
+        {"FM", cmd_mount, { .noargs = On }, { .str = "mount SD card" } }
+    };
+    static sys_commands_t commands = {
+        .n_commands = sizeof(command_list) / sizeof(sys_command_t),
+        .commands = command_list
+    };
+
+    system_register_commands(&commands);
 
     return !!root.name;
 }
