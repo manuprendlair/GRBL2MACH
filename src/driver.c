@@ -326,9 +326,13 @@ static void probeConfigureInvertMask (bool is_probe_away, bool probing)
     // GRBL2MACH: probing towards the probe: the machine stops by itself on contact. At the end of
     // the cycle, take its position and the position where it touched.
     probe_cycle = probing;
-    if(probing)
+    if(probing) {
+        // The core now checks that the probe is free. The machine still runs the end of the move
+        // before (a retract after a first touch): wait for it, else the probe reads as touching.
+        if(!slicer_wait_machine_idle(2000))
+            fprintf(stderr, "[driver] machine not at rest before a probing move: probe state may be stale\n");
         slicer_set_phase(is_probe_away ? Slice_Program : Slice_Probe, 0);
-    else
+    } else
         slicer_probe_end();
 
   probe_invert = settings.probe.invert_probe_pin;
