@@ -463,8 +463,11 @@ static void track_controller (rnr_sink_t *s, const rnr_status_t *st, uint64_t no
     s->run_done = best;
     s->run_done_time = now;
     s->track_fixes++;
-    // the controller will have run every slice sent then
-    s->busy_until = now + (uint64_t)(s->run_slices - best) * SLICE_US;
+    // The controller will have run every slice sent then. Moves often end on a few slices without
+    // steps, which the counters cannot tell apart: at the end position, there is nothing left to
+    // run. Otherwise every report (50 ms) would put the end off again, and the run never closed:
+    // a probing move, waiting for its own run, never started.
+    s->busy_until = d[n - 1] == 0 ? now : now + (uint64_t)(s->run_slices - best) * SLICE_US;
 }
 
 // Stops the machine for a probe protection event: same as stop(), the core then resets
