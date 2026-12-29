@@ -12,7 +12,7 @@
   the header that opens the release page. Off from the window menu ("Check for updates").
 
   Pages: the header and the tabs are always there; the status page is drawn here, the tool
-  changer page in gui_atc.c.
+  changer page in gui_atc.c, the probing page in gui_probing.c.
 */
 
 #ifndef _WIN32_WINNT
@@ -60,8 +60,8 @@
 #define WM_APP_UPDATE   (WM_APP + 3)
 
 enum { ID_LIST = 100, ID_RECONNECT, ID_PROFILE, ID_EDIT, ID_LOG, ID_CLEAR, ID_ALL, ID_ABOUT, ID_UPDATE,
-       ID_TAB_STATUS, ID_TAB_ATC };
-enum { Page_Status, Page_Atc };
+       ID_TAB_STATUS, ID_TAB_ATC, ID_TAB_PROBING };
+enum { Page_Status, Page_Atc, Page_Probing };
 enum { Led_Grey, Led_Green, Led_Orange, Led_Red, Led_Count };
 typedef enum { Lvl_Info, Lvl_Warning, Lvl_Problem } level_t;
 
@@ -139,7 +139,7 @@ static char log_path[MAX_PATH];
 static FILE *log_file;
 
 static HANDLE window_thread, window_ready;
-static HWND hwnd, list, btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, btn_update, tab_status, tab_atc;
+static HWND hwnd, list, btn_reconnect, btn_profile, btn_edit, btn_log, btn_about, btn_clear, chk_all, btn_update, tab_status, tab_atc, tab_probing;
 static int current_page = Page_Status;
 static HFONT font_title, font_text, font_bold;
 static int dpi = 96;
@@ -656,6 +656,10 @@ static void paint (HDC dc, int w, int h)
         atc_page_paint(dc);
         return;
     }
+    if(current_page == Page_Probing) {
+        probing_page_paint(dc);
+        return;
+    }
 
     // Rows
     struct { const char *label, *value; COLORREF col; UINT flags; } rows[ROWS] = {
@@ -690,7 +694,9 @@ static void layout (int w, int h)
 
     MoveWindow(tab_status, S(MARGIN), S(HEADER_H) + 1, S(80), S(TABS_H) - 1, TRUE);
     MoveWindow(tab_atc, S(MARGIN) + S(80), S(HEADER_H) + 1, S(80), S(TABS_H) - 1, TRUE);
+    MoveWindow(tab_probing, S(MARGIN) + S(160), S(HEADER_H) + 1, S(80), S(TABS_H) - 1, TRUE);
     atc_page_layout(S(PAGE_Y), w, h);
+    probing_page_layout(S(PAGE_Y), w, h);
 
     int widths[] = { 160, 120, 100, 90 };
 
@@ -750,8 +756,10 @@ static void show_page (int new_page)
     for(size_t i = 0; i < sizeof(status) / sizeof(status[0]); i++)
         ShowWindow(status[i], new_page == Page_Status ? SW_SHOW : SW_HIDE);
     atc_page_show(new_page == Page_Atc);
+    probing_page_show(new_page == Page_Probing);
     InvalidateRect(tab_status, NULL, FALSE);
     InvalidateRect(tab_atc, NULL, FALSE);
+    InvalidateRect(tab_probing, NULL, FALSE);
     InvalidateRect(hwnd, NULL, FALSE);
 }
 
@@ -1011,6 +1019,7 @@ static void apply_theme (void)
         DeleteObject(field_brush);
     field_brush = CreateSolidBrush(pal->surface);
     atc_page_theme();
+    probing_page_theme();
 
     HMENU menu = GetSystemMenu(hwnd, FALSE);
     CheckMenuRadioItem(menu, SYS_THEME_AUTO, SYS_THEME_DARK, SYS_THEME_AUTO + 0x10 * theme_choice, MF_BYCOMMAND);
@@ -1033,12 +1042,15 @@ static void draw_button (const DRAWITEMSTRUCT *di)
     RECT r = di->rcItem;
     bool down = di->itemState & ODS_SELECTED, disabled = di->itemState & ODS_DISABLED;
     bool focus = (di->itemState & ODS_FOCUS) && !(di->itemState & ODS_NOFOCUSRECT);
-    bool on = (di->CtlID == ID_ALL && list_all) || di->CtlID == ID_UPDATE || atc_page_accent((int)di->CtlID);
+    bool on = (di->CtlID == ID_ALL && list_all) || di->CtlID == ID_UPDATE ||
+              ((int)di->CtlID >= ID_PAGE_PROBING ? probing_page_accent((int)di->CtlID) : atc_page_accent((int)di->CtlID));
     char text[64];
 
+    if(di->CtlID >= ID_PAGE_PROBING && probing_page_draw(di))
+        return;
     FillRect(dc, &r, bg_brush);
-    if(di->CtlID == ID_TAB_STATUS || di->CtlID == ID_TAB_ATC) {
-        bool current = (di->CtlID == ID_TAB_ATC) == (current_page == Page_Atc);
+    if(di->CtlID >= ID_TAB_STATUS && di->CtlID <= ID_TAB_PROBING) {
+        bool current = (int)di->CtlID - ID_TAB_STATUS == current_page;
         GetWindowTextA(di->hwndItem, text, sizeof(text));
         SetBkMode(dc, TRANSPARENT);
         draw_text(dc, current ? font_bold : font_text, current || focus ? pal->text : pal->muted, text, r.left, r.top,
@@ -1299,7 +1311,9 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             btn_update = CreateWindowA("BUTTON", "Update available", bs & ~WS_VISIBLE, 0, 0, 0, 0, h, (HMENU)ID_UPDATE, inst, NULL);
             tab_status = CreateWindowA("BUTTON", "Status", bs, 0, 0, 0, 0, h, (HMENU)ID_TAB_STATUS, inst, NULL);
             tab_atc = CreateWindowA("BUTTON", "ATC", bs, 0, 0, 0, 0, h, (HMENU)ID_TAB_ATC, inst, NULL);
+            tab_probing = CreateWindowA("BUTTON", "Probing", bs, 0, 0, 0, 0, h, (HMENU)ID_TAB_PROBING, inst, NULL);
             atc_page_create(h);
+            probing_page_create(h);
             HMENU menu = GetSystemMenu(h, FALSE);
             AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
             AppendMenuA(menu, MF_STRING, SYS_THEME_AUTO, "Theme: as Windows");
@@ -1349,7 +1363,7 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
         case WM_GETMINMAXINFO: {
             MINMAXINFO *mm = (MINMAXINFO *)lp;
             mm->ptMinTrackSize.x = S(720);
-            mm->ptMinTrackSize.y = S(620);
+            mm->ptMinTrackSize.y = S(680);
             return 0;
         }
 
@@ -1415,6 +1429,7 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if(list_serial != entry_serial)
                 fill_list();
             atc_page_timer();
+            probing_page_timer();
             return 0;
 
         case WM_APP_LOG:
@@ -1442,6 +1457,10 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         case WM_COMMAND:
+            if(LOWORD(wp) >= ID_PAGE_PROBING) {
+                probing_page_command(LOWORD(wp), HIWORD(wp));
+                return 0;
+            }
             if(LOWORD(wp) >= ID_PAGE_ATC) {
                 atc_page_command(LOWORD(wp), HIWORD(wp));
                 return 0;
@@ -1449,6 +1468,7 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
             switch(LOWORD(wp)) {
                 case ID_TAB_STATUS: show_page(Page_Status); break;
                 case ID_TAB_ATC: show_page(Page_Atc); break;
+                case ID_TAB_PROBING: show_page(Page_Probing); break;
                 case ID_RECONNECT: on_reconnect(); break;
                 case ID_PROFILE: on_load_profile(); break;
                 case ID_LOG: ShellExecuteA(h, "open", log_path, NULL, NULL, SW_SHOWNORMAL); break;
@@ -1540,7 +1560,7 @@ static DWORD WINAPI window_main (LPVOID arg)
                        .hCursor = LoadCursorA(NULL, (LPCSTR)IDC_ARROW), .lpszClassName = WINDOW_CLASS };
     RegisterClassExA(&wc);
     HWND w = CreateWindowExA(0, WINDOW_CLASS, "GRBL2MACH " GRBL2MACH_VERSION, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                             CW_USEDEFAULT, CW_USEDEFAULT, S(760), S(620), NULL, NULL, wc.hInstance, NULL);
+                             CW_USEDEFAULT, CW_USEDEFAULT, S(800), S(700), NULL, NULL, wc.hInstance, NULL);
     SetEvent(window_ready);
     if(!w)
         return 1;

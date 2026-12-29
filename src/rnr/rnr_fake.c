@@ -37,6 +37,9 @@
                                          board: about 5020 us for 5 ms)
     GRBL2MACH_FAKE_PROBE_Z=<z>           probe triggered at live Z <= <z> steps
     GRBL2MACH_FAKE_PROBE_PIN=<n>         that probe is wired on IN<n> (default: the input the configuration declares)
+    GRBL2MACH_FAKE_WORKPIECE=<x0>,<y0>,<x1>,<y1>,<top>,<r>[,1]   a block (or a pocket with ,1) the main probe,
+                                         a ball of radius <r>, touches from the sides and from above (steps)
+    GRBL2MACH_FAKE_PROBE_HAND=<file>     the main probe is held by hand as long as this file exists
     GRBL2MACH_FAKE_TOOLSETTER=<n>,<z>    a second probe (toolsetter) on IN<n>, active high, triggered at live Z <= <z>
   The e-stop input is IN1, active high. As the real board, the fake one stops by itself on it only
   when the configuration frame declares it (byte 13, high nibble = 1); otherwise it only reports it.
@@ -87,6 +90,10 @@ typedef struct {
     uint8_t main_pin, tool_pin;     // physical probes: main probe input (0 = the declared one), toolsetter input
     bool has_tool;
     int32_t tool_z;
+    bool has_part, part_inside;     // workpiece the main probe touches in X, Y and Z
+    int32_t part[6];                // x0 y0 x1 y1 top ball radius
+    const char *hand_file;
+    bool hand;                      // the probe is held by hand
     int32_t home_hyst;              // a triggered switch releases only that far below its trigger point
     uint32_t slice_us_forced;       // GRBL2MACH_FAKE_SLICE_US: real time to run a slice (0 = Configure's)
     bool home_on[RNR_AXES];
@@ -136,6 +143,18 @@ static uint8_t main_probe_pin (fake_t *f)
     return f->main_pin ? f->main_pin : f->probe_pin;
 }
 
+static bool part_touch (fake_t *f)
+{
+    if(!f->has_part || f->live[2] > f->part[4])
+        return false;
+
+    int32_t r = f->part[5], x = f->live[0], y = f->live[1];
+    if(f->part_inside)
+        return x <= f->part[0] + r || x >= f->part[2] - r || y <= f->part[1] + r || y >= f->part[3] - r;
+
+    return x >= f->part[0] - r && x <= f->part[2] + r && y >= f->part[1] - r && y <= f->part[3] + r;
+}
+
 // The probe wired on input pin touches: *z = where it triggers
 static bool probe_touch (fake_t *f, uint8_t pin, int32_t *z)
 {
@@ -145,6 +164,10 @@ static bool probe_touch (fake_t *f, uint8_t pin, int32_t *z)
     }
     if(f->has_probe && pin == main_probe_pin(f) && !(f->has_tool && pin == f->tool_pin) && f->live[2] <= f->probe_z) {
         *z = f->probe_z;
+        return true;
+    }
+    if(pin == main_probe_pin(f) && (f->hand || part_touch(f))) {
+        *z = f->live[2];
         return true;
     }
 
@@ -212,6 +235,20 @@ static void run_until (fake_t *f, uint64_t now)
                         f->live[ha] = f->home_pos[ha];
                         f->homes++;
                     } else {
+                        // on a workpiece: back along the slice to the first step that touches
+                        if(part_touch(f)) {
+                            int32_t from[3], n = 0;
+                            for(int a = 0; a < 3; a++) {
+                                from[a] = f->live[a] - s->steps[a];
+                                n = abs(s->steps[a]) > n ? abs(s->steps[a]) : n;
+                            }
+                            for(int32_t k = 0; k <= n; k++) {
+                                for(int a = 0; a < 3; a++)
+                                    f->live[a] = from[a] + (n ? s->steps[a] * k / n : 0);
+                                if(part_touch(f))
+                                    break;
+                            }
+                        }
                         int32_t z = f->probe_z;
                         probe_touch(f, f->probe_pin, &z);
                         f->live[2] = z;
@@ -517,6 +554,12 @@ static int fake_read (rnr_transport_t *t, uint8_t rx[RNR_IN_BYTES], uint32_t tim
     rx[41] = f->outputs;
     for(int a = 0; a < RNR_AXES; a++)
         rnr_put_le32(&rx[13 + a * 8], (uint32_t)f->latched[a]);
+    if(f->hand_file) {
+        FILE *held = fopen(f->hand_file, "r");
+        f->hand = held != NULL;
+        if(held)
+            fclose(held);
+    }
     rnr_put_le16(&rx[42], raw_inputs(f));
     rnr_put_le16(&rx[44], (uint16_t)((now - f->t0) / 1000u));
 
@@ -600,6 +643,15 @@ rnr_transport_t *rnr_fake_open (const char *log_path)
     const char *pp = getenv("GRBL2MACH_FAKE_PROBE_PIN"), *ts = getenv("GRBL2MACH_FAKE_TOOLSETTER");
     if(pp)
         f->main_pin = (uint8_t)atoi(pp);
+    const char *wp = getenv("GRBL2MACH_FAKE_WORKPIECE");
+    long w[7] = {0};
+    if(wp && sscanf(wp, "%ld,%ld,%ld,%ld,%ld,%ld,%ld", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6]) >= 6) {
+        for(int i = 0; i < 6; i++)
+            f->part[i] = (int32_t)w[i];
+        f->part_inside = w[6] != 0;
+        f->has_part = true;
+    }
+    f->hand_file = getenv("GRBL2MACH_FAKE_PROBE_HAND");
     long tp, tz;
     if(ts && sscanf(ts, "%ld,%ld", &tp, &tz) == 2 && tp >= 1 && tp <= 12) {
         f->tool_pin = (uint8_t)tp;

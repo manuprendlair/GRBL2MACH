@@ -1,0 +1,30 @@
+; P612.macro - GRBL2MACH probing: touches a face twice, fast then slowly
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; either version 3 of the License, or (at your option) any later version. It is distributed
+; WITHOUT ANY WARRANTY; see <https://www.gnu.org/licenses/>.
+;
+; G65 P612 X Y Z Q: X Y Z = direction (-1, 0 or 1 each), Q = longest search. Feeds and back
+; off in #1763 #1764 #1765. #1776 #1777 #1778 = machine position at the second contact,
+; #1779 = 1, or 2 when nothing was touched. Ends backed off from the face, in G21 G90.
+
+#1779 = 2
+G91
+G38.3 P0 X[#24 * #17] Y[#25 * #17] Z[#26 * #17] F[#1763]
+o10 if [#5070 EQ 1]
+  G0 X[0 - #24 * #1765] Y[0 - #25 * #1765] Z[0 - #26 * #1765]
+  #<again> = [#1765 + 1]
+  G38.3 P0 X[#24 * #<again>] Y[#25 * #<again>] Z[#26 * #<again>] F[#1764]
+  o20 if [#5070 EQ 1]
+    ; machine position = work position + offset of the work system it was probed in
+    #<wcs> = [5200 + 20 * #5220]
+    #1776 = [#5061 + #[#<wcs> + 1]]
+    #1777 = [#5062 + #[#<wcs> + 2]]
+    #1778 = [#5063 + #[#<wcs> + 3]]
+    G0 X[0 - #24 * #1765] Y[0 - #25 * #1765] Z[0 - #26 * #1765]
+    #1779 = 1
+  o20 endif
+o10 endif
+G90
+M99

@@ -1,0 +1,25 @@
+; P613.macro - GRBL2MACH probing: goes to a place with the probe watched
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; either version 3 of the License, or (at your option) any later version. It is distributed
+; WITHOUT ANY WARRANTY; see <https://www.gnu.org/licenses/>.
+;
+; G65 P613 X Y Z: machine coordinates, all three, in G21. A straight move that stops if the
+; probe touches something, then goes back where it came from. #1779 = 1, or 20 if it touched.
+
+#1779 = 1
+G4 P0    ; #<_abs_x> is where the machine is now: let the moves before end first
+#<x> = #<_abs_x>
+#<y> = #<_abs_y>
+#<z> = #<_abs_z>
+o10 if [ABS[#24 - #<x>] GT 0.01 OR ABS[#25 - #<y>] GT 0.01 OR ABS[#26 - #<z>] GT 0.01]
+  G91
+  G38.3 P0 X[#24 - #<x>] Y[#25 - #<y>] Z[#26 - #<z>] F1000
+  G90
+  o20 if [#5070 EQ 1]
+    G53 G0 X[#<x>] Y[#<y>] Z[#<z>]
+    #1779 = 20
+  o20 endif
+o10 endif
+M99

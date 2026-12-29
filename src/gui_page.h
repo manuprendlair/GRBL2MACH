@@ -19,6 +19,7 @@ typedef struct {
 } palette_t;
 
 #define ID_PAGE_ATC     200     // control ids of the tool changer page: 200..299
+#define ID_PAGE_PROBING 300     // control ids of the probing page: 300..399
 
 int gui_px (int v);                         // pixels at 96 dpi -> pixels
 const palette_t *gui_palette (void);
@@ -40,5 +41,16 @@ void atc_page_timer (void);
 void atc_page_command (int id, int code);
 bool atc_page_accent (int id);              // button drawn in the accent colour
 bool atc_page_unsaved (void);               // values typed and not applied
+
+// Probing page (gui_probing.c)
+void probing_page_create (HWND parent);
+void probing_page_show (bool show);
+void probing_page_layout (int top, int w, int h);
+void probing_page_paint (HDC dc);
+void probing_page_theme (void);
+void probing_page_timer (void);
+void probing_page_command (int id, int code);
+bool probing_page_accent (int id);
+bool probing_page_draw (const DRAWITEMSTRUCT *di);  // false: an ordinary button
 
 #endif

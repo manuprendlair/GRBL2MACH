@@ -52,6 +52,7 @@
 #include "mcode_alarm.h"
 #include "mach3.h"
 #include "atc_link.h"
+#include "probe_link.h"
 #include "irq_lock.h"
 #include "rnr/rnr_os.h"
 
@@ -800,6 +801,7 @@ void sim_process_realtime (uint_fast16_t state)
     else
         irq_lock_core_yield(true);
     slicer_core_poll(); // GRBL2MACH: slicer work on the core thread (reconnection)
+    probe_link_poll(); // GRBL2MACH: cycles of the probing page of the window (before the controlled stop: it may ask for one)
     slicer_safe_stop_poll(); // GRBL2MACH: controlled stop (client gone, program closing)
     atc_link_poll(); // GRBL2MACH: machine state for the tool changer page of the window
     slicer_jog_poll(); // GRBL2MACH: jog cancelled: the machine stops at once
@@ -956,6 +958,7 @@ bool driver_init ()
     ioports_add_digital(&aux);
 
     mcode_alarm_init();    // GRBL2MACH: M101, alarm raised by a macro
+    probe_link_init();     // GRBL2MACH: probing page of the window
 
 	board_init();
 

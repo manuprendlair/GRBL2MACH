@@ -1,0 +1,125 @@
+; P611.macro - GRBL2MACH probing: one edge, one corner or the top of the workpiece
+;
+; The order of the moves follows the edge finder of ioSender (Terje Io, BSD 3-Clause,
+; https://github.com/terjeio/ioSender); no code of it is used.
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; either version 3 of the License, or (at your option) any later version. It is distributed
+; WITHOUT ANY WARRANTY; see <https://www.gnu.org/licenses/>.
+;
+; Started by the Probing tab of the GRBL2MACH window (src/probe_link.c), which sets:
+;   #1750 #1751  side of the workpiece in X and Y: -1 left/front, 1 right/back, 0 not probed
+;   #1752  1: inside (pocket), the probe is already down, nothing moves in Z
+;   #1753  down from the start height        #1754  clearance from the edge
+;   #1755  distance from the corner          #1756  longest search, X and Y
+;   #1757  1: touch the top (alone when no side is given, else after the sides)
+;   #1758  that far inside the edges         #1759  longest search, Z
+;   #1760 #1761  ball diameter as measured in X and in Y
+;   #1762  Z travel of the probe before it triggers
+;   #1763 #1764  feed of the first and of the second touch   #1765  back off between them
+; Results, machine coordinates: #1771 X, #1772 Y, #1773 Z. #1770: 1 done, 11 12 13 nothing
+; touched in X, Y, Z, 20 something touched on the way (0 while it runs).
+; Start: probe above the edge or the corner (inside: in the pocket, near the corner).
+; Every move is made with the probe watched, except back over a path just travelled.
+
+#1770 = 0
+#<units> = 20
+o100 if [#<_metric> EQ 1]
+  #<units> = 21
+o100 endif
+#<incremental> = #<_incremental>
+G21 G90
+G4 P0
+#<x0> = #<_abs_x>
+#<y0> = #<_abs_y>
+#<z0> = #<_abs_z>
+#<xe> = #<x0>
+#<ye> = #<y0>
+#<sx> = #1750
+#<sy> = #1751
+#<outside> = [1 - #1752]
+#<status> = 1
+
+; ---- face in X
+o200 if [#<sx> NE 0]
+  #<xs> = [#<x0> + #<outside> * #<sx> * [#1754 + #1760 / 2]]
+  #<ys> = [#<y0> - #<outside> * #<sy> * #1755]
+  #<dir> = [#<sx> * [1 - 2 * #<outside>]]
+  o210 if [#<outside> EQ 1]
+    G65 P613 X[#<xs>] Y[#<ys>] Z[#<z0>]
+    #<status> = #1779
+    o211 if [#<status> EQ 1]
+      G65 P613 X[#<xs>] Y[#<ys>] Z[#<z0> - #1753]
+      #<status> = #1779
+    o211 endif
+  o210 endif
+  o220 if [#<status> EQ 1]
+    G65 P612 X[#<dir>] Y0 Z0 Q[#1756]
+    o221 if [#1779 EQ 1]
+      #<xe> = [#1776 + #<dir> * #1760 / 2]
+      #1771 = #<xe>
+    o221 else
+      #<status> = 11
+    o221 endif
+    G53 G0 X[#<xs>] Y[#<ys>]
+    G53 G0 Z[#<z0>]
+  o220 endif
+o200 endif
+
+; ---- face in Y
+o300 if [#<sy> NE 0 AND #<status> EQ 1]
+  #<xs> = [#<xe> - #<sx> * #1755]
+  o305 if [#<outside> EQ 0]
+    #<xs> = #<x0>
+  o305 endif
+  #<ys> = [#<y0> + #<outside> * #<sy> * [#1754 + #1761 / 2]]
+  #<dir> = [#<sy> * [1 - 2 * #<outside>]]
+  o310 if [#<outside> EQ 1]
+    G65 P613 X[#<xs>] Y[#<ys>] Z[#<z0>]
+    #<status> = #1779
+    o311 if [#<status> EQ 1]
+      G65 P613 X[#<xs>] Y[#<ys>] Z[#<z0> - #1753]
+      #<status> = #1779
+    o311 endif
+  o310 endif
+  o320 if [#<status> EQ 1]
+    G65 P612 X0 Y[#<dir>] Z0 Q[#1756]
+    o321 if [#1779 EQ 1]
+      #<ye> = [#1777 + #<dir> * #1761 / 2]
+      #1772 = #<ye>
+    o321 else
+      #<status> = 12
+    o321 endif
+    G53 G0 X[#<xs>] Y[#<ys>]
+    G53 G0 Z[#<z0>]
+  o320 endif
+o300 endif
+
+; ---- top
+o400 if [#1757 EQ 1 AND #<status> EQ 1]
+  G65 P613 X[#<xe> - #<sx> * #1758] Y[#<ye> - #<sy> * #1758] Z[#<z0>]
+  #<status> = #1779
+  o410 if [#<status> EQ 1]
+    G65 P612 X0 Y0 Z-1 Q[#1759]
+    o411 if [#1779 EQ 1]
+      #1773 = [#1778 + #1762]
+    o411 else
+      #<status> = 13
+    o411 endif
+    G53 G0 Z[#<z0>]
+  o410 endif
+o400 endif
+
+; ---- ends above what was found, at the start height
+o500 if [#<outside> EQ 1 AND #<status> EQ 1]
+  G65 P613 X[#<xe>] Y[#<ye>] Z[#<z0>]
+  #<status> = #1779
+o500 endif
+
+G[#<units>]
+o510 if [#<incremental> EQ 1]
+  G91
+o510 endif
+#1770 = #<status>
+M99

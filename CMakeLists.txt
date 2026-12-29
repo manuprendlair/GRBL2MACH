@@ -23,6 +23,8 @@ add_compile_definitions(F_CPU=16000000)
 add_compile_definitions(N_AXIS=4)
 # GRBL2MACH: expressions, O-word flow control and named parameters, needed by tc.macro and the G65 macros
 add_compile_definitions(NGC_EXPRESSIONS_ENABLE=1)
+# GRBL2MACH: hook of the core fork, refuses the moves that would break a probe left down (probe_link.c)
+add_compile_definitions(GCODE_MOTION_HOOK_ENABLE=1)
 #add_compile_definitions(SQUARING_ENABLED=1)
 
 # Capture the effective build-time flags for the -v/--version output.
@@ -89,6 +91,7 @@ add_executable(grbl2mach
 	src/fs_posix.c
     src/mcode_alarm.c
     src/atc_link.c
+    src/probe_link.c
     src/slicer.c
     src/mach3.c
     src/irq_lock.c
@@ -105,7 +108,7 @@ if (WIN32)
     # GRBL2MACH: icon and version shown by Windows
     enable_language(RC)
     configure_file(${CMAKE_CURRENT_LIST_DIR}/src/grbl2mach.rc.in ${CMAKE_CURRENT_BINARY_DIR}/grbl2mach.rc @ONLY)
-    target_sources(grbl2mach PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/grbl2mach.rc src/gui_win.c src/gui_atc.c src/gui_atc_advanced.c src/atc_config.c)
+    target_sources(grbl2mach PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/grbl2mach.rc src/gui_win.c src/gui_atc.c src/gui_atc_advanced.c src/gui_probing.c src/atc_config.c)
     # GRBL2MACH: status window
     target_link_libraries(grbl2mach PRIVATE comctl32 comdlg32 uxtheme winhttp)
     set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/grbl2mach.rc PROPERTIES

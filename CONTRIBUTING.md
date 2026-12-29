@@ -29,6 +29,8 @@ node tests\mach3_editor_test.js
 
 - `powershell -File tests\run_gui_atc.ps1` drives the *ATC* tab of the window on the fake controller (about a minute, no
   other GRBL2MACH window open). Run it after a change in `src/gui_*.c`, `src/atc_*.c` or `macros/atc`.
+- `powershell -File tests\run_gui_probing.ps1` does the same for the *Probing* tab, on a workpiece the fake controller
+  simulates (about two minutes). Run it after a change in `src/gui_*.c`, `src/probe_link.c` or `macros/probing`.
 - `-Scenario <name>` runs one scenario of the fake controller (`src/rnr/rnr_fake.c`). See the `ValidateSet` at the top of
   the script for the names.
 - On Windows the program's console input cannot be piped. Drive it over TCP with `-p <port>`.
@@ -55,6 +57,8 @@ node tests\mach3_editor_test.js
   Messages are classified by the marks in `problem_marks` and `warning_marks`; keep them in step with new messages.
 - Settings from `MACH3.xml` are reapplied at every launch (`put_setting` in `mach3.c`). A value sent with `$nnn=` from the
   sender does not survive the next launch.
+- In a macro, `#<_abs_x>` and the like give where the simulated machine is now, not where the moves already read will end.
+  Put a `G4 P0` before reading them after a `G0` or `G1`.
 
 ## Project rules
 

@@ -1,0 +1,22 @@
+; P610.macro - GRBL2MACH probing: settings
+;
+; Written by the Probing tab of the GRBL2MACH window, one setting per line. Millimetres,
+; mm/min. The cycles do not read this file: the window hands them the values.
+
+; ******** 3D PROBE ********
+#<_probe_ball> = 2
+#<_probe_feed> = 300
+#<_probe_slow_feed> = 50
+#<_probe_back_off> = 2
+; 1: the probe must be touched by hand before a measurement
+#<_probe_hand_test> = 1
+
+; ******** EDGES AND CORNERS ********
+#<_probe_down> = 10
+#<_probe_clearance> = 5
+#<_probe_corner> = 10
+#<_probe_search> = 15
+; 1: the top is touched once the edge or the corner is known, that far inside it
+#<_probe_top> = 1
+#<_probe_inset> = 5
+M99
