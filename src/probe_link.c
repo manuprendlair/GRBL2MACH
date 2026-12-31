@@ -279,7 +279,7 @@ static void start (const sink_inputs_t *in, bool known)
         const float v[] = {
             (float)c.side_x, (float)c.side_y, c.inside ? 1.0f : 0.0f, c.down, c.clearance, c.corner, c.search, c.top ? 1.0f : 0.0f,
             c.inset, c.top_search, c.ball_x, c.ball_y, c.z_travel, c.feed, c.slow_feed, c.back_off,
-            c.size[0], c.size[1], (float)c.passes, c.round ? 1.0f : 0.0f
+            c.size[0], c.size[1], (float)c.passes, c.round ? (c.apart ? 2.0f : 1.0f) : 0.0f
         };
         for(unsigned i = 0; i < sizeof(v) / sizeof(v[0]); i++)
             ngc_param_set((ngc_param_id_t)(PARAM_IN + i), v[i]);

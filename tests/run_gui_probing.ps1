@@ -4,9 +4,9 @@
 # (GRBL2MACH_FAKE_WORKPIECE), homes it, then probes edges, corners and the top and compares with
 # where the workpiece is. Close any running GRBL2MACH window first (one window at a time).
 #
-# Usage: powershell -File tests\run_gui_probing.ps1 [-Part edges|round|rectangle|dimensions|angle|tool|all] [-OutDir folder]     (screenshots are saved there)
+# Usage: powershell -File tests\run_gui_probing.ps1 [-Part edges|round|rectangle|dimensions|angle|tool|calibration|calibration_z|all] [-OutDir folder]     (screenshots are saved there)
 
-param([ValidateSet("edges", "round", "rectangle", "dimensions", "angle", "tool", "all")] [string]$Part = "all", [string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
+param([ValidateSet("edges", "round", "rectangle", "dimensions", "angle", "tool", "calibration", "calibration_z", "all")] [string]$Part = "all", [string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "sim_client.ps1")
@@ -14,9 +14,10 @@ $ErrorActionPreference = "Stop"
 $inv = [Globalization.CultureInfo]::InvariantCulture
 
 # control ids: see gui_win.c and gui_probing.c
-$Tab = 111; $Field = 300; $Category = 320; $Outside = 330; $Inside = 331; $Top = 332; $HandTest = 333; $Start = 334; $Stop = 335; $Zero = 336; $Clear = 337; $Picture = 340
-$F = @{ Diameter = 0; SizeX = 1; SizeY = 2; Length = 3; Width = 4; Spread = 5; Down = 6; Clearance = 7; Corner = 8; Search = 9; Inset = 10; Passes = 11; Ball = 12; Feed = 13; Slow = 14; BackOff = 15 }
-$Centers = $Category + 1; $Dims = $Category + 2; $Angle = $Category + 3; $Tool = $Category + 4; $Setup = $Category + 5; $ByHand = 354; $Again = 355; $Yes = 356; $Forget = 357; $AlongX = 350; $AlongY = 351; $Touch1 = 352; $Touch2 = 353
+$Tab = 111; $Field = 360; $Category = 320; $Outside = 330; $Inside = 331; $Top = 332; $HandTest = 333; $Start = 334; $Stop = 335; $Zero = 336; $Clear = 337; $Picture = 340
+$F = @{ Diameter = 0; SizeX = 1; SizeY = 2; Length = 3; Width = 4; Spread = 5; Down = 6; Clearance = 7; Corner = 8; Search = 9; Inset = 10; Passes = 11; KnownD = 12; KnownX = 13; KnownY = 14; Shim = 15; Ball = 16; ZTravel = 17; Feed = 18; Slow = 19; BackOff = 20 }
+$Centers = $Category + 1; $Dims = $Category + 2; $Angle = $Category + 3; $Tool = $Category + 4; $Setup = $Category + 5; $ByHand = 354; $Again = 355; $Yes = 356; $Forget = 357
+$Stylus = 381; $New = 387; $Delete = 388; $CalXY = 389; $CalZ = 390; $Shape = 391; $Surface = 394; $ShimOn = 395; $Save = 396; $HalfTurn = 397; $Name = 398; $AlongX = 350; $AlongY = 351; $Touch1 = 352; $Touch2 = 353
 $P = @{ BackLeft = 0; Back = 1; BackRight = 2; Left = 3; Top = 4; Right = 5; FrontLeft = 6; Front = 7; FrontRight = 8 }
 
 function Test-Enabled($w, [int]$id) { [W]::IsWindowEnabled([W]::GetDlgItem($w.H, $id)) }
@@ -72,7 +73,7 @@ Remove-Item $sd -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $sd | Out-Null
 $exe = (Resolve-Path $script:SimExe).Path
 $fakeEnv = @{ GRBL2MACH_FAKE_HOME = "2000,1500,1000,99999999"; GRBL2MACH_FAKE_HOME_HYST = "120"; GRBL2MACH_FAKE_PROBE_PIN = "2"
-              GRBL2MACH_FAKE_TOOLSETTER = "5,-24500"; GRBL2MACH_FAKE_PROBE_HAND = $hand; GRBL2MACH_FAKE_WORKPIECE = "" }
+              GRBL2MACH_FAKE_TOOLSETTER = "5,-24500"; GRBL2MACH_FAKE_PROBE_HAND = $hand; GRBL2MACH_FAKE_WORKPIECE = ""; GRBL2MACH_FAKE_PROBE_OFF = $null }
 foreach ($k in $fakeEnv.Keys) { [Environment]::SetEnvironmentVariable($k, $fakeEnv[$k]) }
 $s = $null; $w = $null
 try {
@@ -325,6 +326,78 @@ try {
     Start-Bridge $piece -Again; Start-Sleep -Milliseconds 600
     Check (-not (Test-Enabled $w $Yes) -and (Get-LogText) -notmatch "was in the spindle") "not asked again at the next start"
     Stop-Bridge
+    }
+    if ($Part -in "calibration", "calibration_z", "all") {
+    # The ball measures 2 mm, 0.04 mm off the spindle axis in X and 0.032 in Y; it is given as 2.06 mm.
+    $turned = Join-Path $OutDir "turned"; $styli = Join-Path $sd "probe_styli.txt"
+    function Set-Name([string]$v) { [W]::SendMessageA([W]::GetDlgItem($w.H, $Name), 0xC, [IntPtr]::Zero, $v) | Out-Null }
+    function Get-Field([string]$name) { $b = New-Object Text.StringBuilder 64; [W]::SendMessageA([W]::GetDlgItem($w.H, $Field + $F[$name]), 0xD, [IntPtr]64, $b) | Out-Null; $b.ToString() }
+    function Get-Calibration { $m = [regex]::Matches((Get-LogText), "\[probe\] calibration.*"); if ($m.Count) { $m[$m.Count - 1].Value.Trim() } }
+    function Get-Stylus([string]$name) { $m = [regex]::Match([IO.File]::ReadAllText($styli), "(?m)^stylus (\S+) (\S+) (\S+) (\S+) (\S+) $name\r?$"); 1..5 | ForEach-Object { [double]::Parse("0" + $m.Groups[$_].Value, $inv) } }
+    [Environment]::SetEnvironmentVariable("GRBL2MACH_FAKE_PROBE_OFF", "10,8,$turned"); Remove-Item $turned -ErrorAction SilentlyContinue
+    if ($Part -ne "calibration_z") { foreach ($c in @{ N = "Bore"; I = 0; K = ",3"; X = -175, -145; Y = -140, -110; Size = @{ KnownD = "30" }; At = "X-159 Y-126"; Z = -45 },
+                   @{ N = "Round part"; I = 1; K = ",2"; X = -175, -145; Y = -140, -110; Size = @{ KnownD = "30" }; At = "X-159 Y-126"; Z = -35 },
+                   @{ N = "Block"; I = 2; K = ""; X = -200, -120; Y = -150, -100; Size = @{ KnownX = "80"; KnownY = "50" }; At = "X-161 Y-124"; Z = -35 }) {
+        "=== window: calibration in X Y, $($c.N)"
+        Start-Bridge @($c.X[0], $c.Y[0], $c.X[1], $c.Y[1], -40) $c.K
+        Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+        Click $w $Tab; Click $w $Setup
+        if ($c.I -eq 0) {
+            Save-Shot $w "k_fresh"; Set-Name "Ruby 2 mm"; Set-Field $w Ball "2.06"; Set-Field $w Feed "1500"; Set-Field $w Slow "300"
+            Click $w $New; Set-Name "Long 3 mm"; Set-Field $w Ball "3"; Click $w $Stylus
+            Check ((Get-Field Ball) -eq "2.06" -and (Get-Stylus "Long 3 mm")[0] -eq 3) "two styli with a name, each with its ball"
+        }
+        foreach ($k in $c.Size.Keys) { Set-Field $w $k $c.Size[$k] }
+        Click $w ($Shape + $c.I); Touch-ByHand; Move-To $s $c.At; Move-To $s "Z$($c.Z)"
+        $r = Invoke-Cycle $w; Start-Sleep -Milliseconds 400; $one = Get-Calibration; Save-Shot $w "k_1_$($c.I)"
+        $tol = if ($c.I -eq 2) { 0.009 } else { 0.02 }
+        if ($c.I -eq 0) {
+        New-Item -ItemType File -Force $turned | Out-Null; $r2 = Invoke-Cycle $w $HalfTurn; Start-Sleep -Milliseconds 400; $two = Get-Calibration; Save-Shot $w "k_2_$($c.I)"; Remove-Item $turned
+        $v = [regex]::Match($two, "ball ([0-9.]+) x ([0-9.]+), off center by ([0-9.]+)"); $n = 1..3 | ForEach-Object { [double]::Parse("0" + $v.Groups[$_].Value, $inv) }
+        Check (Test-Near $n[2] 0.0512 0.008) "half a turn: off center by $($n[2]) (0.051)"
+        }
+        $v = [regex]::Match($one, "ball ([0-9.]+) x ([0-9.]+)"); $n = 1..2 | ForEach-Object { [double]::Parse("0" + $v.Groups[$_].Value, $inv) }
+        Check ((Test-Near $n[0] 2 $tol) -and (Test-Near $n[1] 2 $tol)) "ball given as 2.06: $one"
+        Click $w $Save; $g = Get-Stylus "Ruby 2 mm"
+        Check ((Test-Near $g[1] 2 $tol) -and (Test-Near $g[2] 2 $tol) -and $g[0] -eq 2.06 -and $g[4] -eq 300) "saved with the stylus: $g"
+        if ($c.I -eq 0) {
+            Set-Field $w KnownD "31"; Touch-ByHand; $r = Invoke-Cycle $w; Start-Sleep -Milliseconds 400; Save-Shot $w "k_wrong"
+            Check ([regex]::Matches((Get-LogText), "\[probe\] calibration").Count -eq 2) "a known size 1 mm wrong is refused"
+        }
+        if ($c.I -eq 2) {
+            Click $w $Dims; Set-Field $w Length "78"; $r = Invoke-Cycle $w; Save-Shot $w "k_used"
+            $l = [double]::Parse("0" + [regex]::Match($r, "length ([0-9.]+)").Groups[1].Value, $inv)
+            Check (Test-Near $l 80 0.009) "the other cycles use it: length $l of 80"
+            Click $w $Setup; Set-Field $w Ball "2.5"; Click $w ($Stylus + 1); $g = Get-Stylus "Ruby 2 mm"
+            Check ($g[0] -eq 2.5 -and $g[1] -eq 0) "another ball diameter: the calibration is dropped"
+        }
+        Stop-Bridge
+    } }
+    [Environment]::SetEnvironmentVariable("GRBL2MACH_FAKE_PROBE_OFF", $null)
+    if ($Part -ne "calibration") {
+
+    "=== window: calibration in Z, tool changer on, every tool measures 15.7 mm"
+    [Environment]::SetEnvironmentVariable("GRBL2MACH_FAKE_TOOLSETTER", "5,$([int](-60 * 250 + 875))")
+    Copy-Item (Join-Path $PSScriptRoot "..\macros\atc\*.macro") $sd
+    $p600 = Join-Path $sd "P600.macro"; $text = [IO.File]::ReadAllText($p600)
+    foreach ($k in @{ nut_z = "-75.7"; safe_z = "-2"; measure_start_z = "-30"; seek_feed = "1500"; set_feed = "200" }.GetEnumerator()) { $text = [regex]::Replace($text, "(?m)^(#<_atc_$($k.Key)> = )[-0-9.]+", "`${1}$($k.Value)") }
+    [IO.File]::WriteAllText($p600, $text)
+    Start-Bridge @(-200, -150, -120, -100, -40)
+    Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null; Invoke-GCode $s "G10 L2 P9 X-60 Y-60"
+    Click $w $Tab; Click $w $Setup; Set-Name "Long 3 mm"; Set-Field $w Feed "1500"; Set-Field $w Slow "300"; Click $w $CalZ; Touch-ByHand; Move-To $s "X-150 Y-125"; Move-To $s "Z-35"
+    Click $w $Surface; Start-Sleep -Milliseconds 500; Save-Shot $w "k_z_refused"
+    Check ((Get-LogText) -notmatch "cycle started") "refused: the probe has not been measured"
+    Click $w $Tool; $r = Invoke-Cycle $w $ByHand; Click $w $Setup; Touch-ByHand; Move-To $s "X-150 Y-125"; Move-To $s "Z-35"
+    $r = Invoke-Cycle $w $Surface; Save-Shot $w "k_z_1"
+    # the cutter: 0.15 mm above where the probe triggered, on a shim of 0.1
+    Click $w $Tool; Invoke-GCode $s "M61 Q1"; $q = Invoke-Cycle $w $Again; Click $w $Setup; Set-Field $w Shim "0.1"
+    Move-To $s "X-150 Y-90"; Click $w $ShimOn; Check ((Get-LogText) -notmatch "calibration in Z") "refused away from where the probe touched"
+    Move-To $s "X-148 Y-125"; Move-To $s "Z-39.848"; Click $w $ShimOn; Save-Shot $w "k_z_2"; Click $w $Save
+    Check ($r -match "done Z-40" -and $q -match "done T1" -and (Get-Calibration) -match "in Z: 0\.05[0-5]" -and (Test-Near (Get-Stylus "Long 3 mm")[3] 0.052 0.004)) "Z correction: $(Get-Calibration), saved with the stylus"
+    Click $w $Category; Click $w ($Picture + $P.Top); Touch-ByHand; Move-To $s "X-150 Y-125 Z-35"; $r = Invoke-Cycle $w
+    Check (Test-Near (Get-Result $r Z) -39.948 0.006) "the top is now read higher: $r"
+    Stop-Bridge
+    }
     }
 } finally {
     Stop-Bridge

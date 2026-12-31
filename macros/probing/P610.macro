@@ -34,4 +34,11 @@
 ; ******** EDGE ANGLE ********
 ; distance between the two touches
 #<_probe_spread> = 50
+
+; ******** CALIBRATION ********
+; the part of known size, the shim under the cutter (the styli: probe_styli.txt)
+#<_probe_known_diameter> = 25
+#<_probe_known_x> = 25
+#<_probe_known_y> = 25
+#<_probe_shim> = 0.1
 M99

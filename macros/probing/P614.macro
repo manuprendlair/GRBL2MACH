@@ -11,7 +11,7 @@
 ; Started by the Probing tab of the GRBL2MACH window (src/probe_link.c), which sets #1752 #1753
 ; #1754 #1756 #1760 #1761 #1763 #1764 #1765 as for P611.macro, and:
 ;   #1766 #1767  size in X and in Y, about       #1768  passes, each from the centre of the one before
-;   #1769  1: round, the size is a diameter
+;   #1769  1: round, the size is a diameter; 2: round, X and Y kept apart (calibration of the probe)
 ; Results: #1771 #1772 centre, machine coordinates, #1774 #1775 size in X and in Y (round: both
 ; the diameter). #1770: 1 done, 11 12 nothing touched in X, Y, 20 something touched on the way.
 ; Start: probe near the centre, in the hole at the depth to touch, or above the workpiece.

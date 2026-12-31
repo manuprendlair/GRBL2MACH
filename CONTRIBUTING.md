@@ -30,7 +30,7 @@ node tests\mach3_editor_test.js
 - `powershell -File tests\run_gui_atc.ps1` drives the *ATC* tab of the window on the fake controller (about a minute, no
   other GRBL2MACH window open). Run it after a change in `src/gui_*.c`, `src/atc_*.c` or `macros/atc`.
 - `powershell -File tests\run_gui_probing.ps1` does the same for the *Probing* tab, on a workpiece the fake controller
-  simulates (about twelve minutes, or `-Part edges|round|rectangle|dimensions|angle|tool`, about two minutes each). Run it after a change in `src/gui_*.c`, `src/probe_link.c`, `src/tool_memory.c` or `macros/probing`.
+  simulates (about fifteen minutes, or `-Part edges|round|rectangle|dimensions|angle|tool|calibration|calibration_z`, about two minutes each). Run it after a change in `src/gui_*.c`, `src/probe_link.c`, `src/tool_memory.c` or `macros/probing`.
 - `-Scenario <name>` runs one scenario of the fake controller (`src/rnr/rnr_fake.c`). See the `ValidateSet` at the top of
   the script for the names.
 - On Windows the program's console input cannot be piped. Drive it over TCP with `-p <port>`.

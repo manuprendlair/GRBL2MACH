@@ -33,6 +33,7 @@ typedef struct {
     float size[2];                  // centre: size in X and Y, about; length: the first one; angle: distance between the touches
     int passes;
     bool round;
+    bool apart;                     // round, but the diameter seen in X and the one in Y are not averaged
     float down, clearance, corner, search, inset, top_search;
     float ball_x, ball_y, z_travel;
     float feed, slow_feed, back_off;

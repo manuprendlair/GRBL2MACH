@@ -42,6 +42,8 @@
                                          <low>: top of its right half, a step down; <turn>: turned around its
                                          centre, thousandths of a degree, counterclockwise from above
     GRBL2MACH_FAKE_PROBE_HAND=<file>     the main probe is held by hand as long as this file exists
+    GRBL2MACH_FAKE_PROBE_OFF=<dx>,<dy>,<file>   its ball is off the spindle axis (steps), on the other side as long as
+                                         this file exists: half a turn of the spindle
     GRBL2MACH_FAKE_TOOLSETTER=<n>,<z>    a second probe (toolsetter) on IN<n>, active high, triggered at live Z <= <z>
   The e-stop input is IN1, active high. As the real board, the fake one stops by itself on it only
   when the configuration frame declares it (byte 13, high nibble = 1); otherwise it only reports it.
@@ -95,7 +97,10 @@ typedef struct {
     int32_t tool_z;
     bool has_part, part_inside, part_round;     // workpiece the main probe touches in X, Y and Z
     int32_t part_low;               // top of the right half
-    double part_cos, part_sin;      // how it is turned
+    long off_x, off_y;              // ball off the spindle axis
+    char turned_file[300];
+    int turned;                     // 1, -1 after half a turn
+    double part_cos, part_sin;      // how the workpiece is turned
     int32_t part[6];                // x0 y0 x1 y1 top ball radius
     const char *hand_file;
     bool hand;                      // the probe is held by hand
@@ -154,7 +159,7 @@ static bool part_touch (fake_t *f)
         return false;
 
     // Where the ball is, seen from the workpiece before it was turned
-    double cx = (f->part[0] + f->part[2]) / 2.0, cy = (f->part[1] + f->part[3]) / 2.0, dx = f->live[0] - cx, dy = f->live[1] - cy;
+    double cx = (f->part[0] + f->part[2]) / 2.0, cy = (f->part[1] + f->part[3]) / 2.0, dx = f->live[0] + f->off_x * f->turned - cx, dy = f->live[1] + f->off_y * f->turned - cy;
     double x = cx + dx * f->part_cos + dy * f->part_sin, y = cy - dx * f->part_sin + dy * f->part_cos;
     int32_t r = f->part[5];
     if(f->live[2] > (x > cx ? f->part_low : f->part[4]))
@@ -574,6 +579,12 @@ static int fake_read (rnr_transport_t *t, uint8_t rx[RNR_IN_BYTES], uint32_t tim
         if(held)
             fclose(held);
     }
+    if(*f->turned_file) {
+        FILE *half = fopen(f->turned_file, "r");
+        f->turned = half ? -1 : 1;
+        if(half)
+            fclose(half);
+    }
     rnr_put_le16(&rx[42], raw_inputs(f));
     rnr_put_le16(&rx[44], (uint16_t)((now - f->t0) / 1000u));
 
@@ -671,6 +682,10 @@ rnr_transport_t *rnr_fake_open (const char *log_path)
         f->has_part = true;
     }
     f->hand_file = getenv("GRBL2MACH_FAKE_PROBE_HAND");
+    const char *off = getenv("GRBL2MACH_FAKE_PROBE_OFF");
+    f->turned = 1;
+    if(off && sscanf(off, "%ld,%ld,%299[^\n]", &f->off_x, &f->off_y, f->turned_file) != 3)
+        f->off_x = f->off_y = 0;
     long tp, tz;
     if(ts && sscanf(ts, "%ld,%ld", &tp, &tz) == 2 && tp >= 1 && tp <= 12) {
         f->tool_pin = (uint8_t)tp;

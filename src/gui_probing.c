@@ -28,10 +28,15 @@
 #define TRAVEL_MARGIN   0.2
 
 enum { Cat_Edges, Cat_Centers, Cat_Dims, Cat_Angle, Cat_Tool, Cat_Setup, Cats };
-enum { F_Diameter, F_SizeX, F_SizeY, F_Length, F_Width, F_Spread, F_Down, F_Clearance, F_Corner, F_Search, F_Inset, F_Passes, F_Ball, F_Feed, F_Slow, F_BackOff, F_Fields };
-enum { ID_FIELD = ID_PAGE_PROBING, ID_CATEGORY = ID_PAGE_PROBING + 20, ID_OUTSIDE = ID_PAGE_PROBING + 30, ID_INSIDE,
+enum { F_Diameter, F_SizeX, F_SizeY, F_Length, F_Width, F_Spread, F_Down, F_Clearance, F_Corner, F_Search, F_Inset, F_Passes, F_KnownD, F_KnownX, F_KnownY, F_Shim,
+       F_Ball, F_ZTravel, F_Feed, F_Slow, F_BackOff, F_Fields };
+enum { ID_CATEGORY = ID_PAGE_PROBING + 20, ID_OUTSIDE = ID_PAGE_PROBING + 30, ID_INSIDE,
        ID_TOP, ID_HAND_TEST, ID_START, ID_STOP, ID_ZERO, ID_CLEAR, ID_PICTURE = ID_PAGE_PROBING + 40,    // + 0..8
-       ID_ALONG_X = ID_PAGE_PROBING + 50, ID_ALONG_Y, ID_TOUCH_1, ID_TOUCH_2, ID_TOOL_HAND, ID_TOOL_AGAIN, ID_TOOL_YES, ID_TOOL_FORGET };
+       ID_ALONG_X = ID_PAGE_PROBING + 50, ID_ALONG_Y, ID_TOUCH_1, ID_TOUCH_2, ID_TOOL_HAND, ID_TOOL_AGAIN, ID_TOOL_YES, ID_TOOL_FORGET,
+       ID_FIELD = ID_PAGE_PROBING + 60,         // + 0..20
+       ID_STYLUS = ID_PAGE_PROBING + 81,        // + 0..5
+       ID_NEW = ID_PAGE_PROBING + 87, ID_DELETE, ID_CAL_XY, ID_CAL_Z, ID_SHAPE,     // + 0..2
+       ID_SURFACE = ID_PAGE_PROBING + 94, ID_SHIM, ID_SAVE, ID_AGAIN, ID_NAME };
 
 typedef struct {
     const char *setting, *label, *unit;
@@ -52,6 +57,11 @@ static const field_t fields[F_Fields] = {
     [F_Search]    = { "_probe_search", "Search distance", "mm", 1, 200, 15 },
     [F_Inset]     = { "_probe_inset", "", "mm", 0.5, 100, 5 },
     [F_Ball]      = { "_probe_ball", "Ball diameter", "mm", 0.1, 20, 2 },
+    [F_KnownD]    = { "_probe_known_diameter", "Known diameter", "mm", 3, 500, 25 },
+    [F_KnownX]    = { "_probe_known_x", "Known size in X", "mm", 1, 1000, 25 },
+    [F_KnownY]    = { "_probe_known_y", "Known size in Y", "mm", 1, 1000, 25 },
+    [F_Shim]      = { "_probe_shim", "Shim thickness", "mm", 0, 50, 0.1 },
+    [F_ZTravel]   = { "_probe_z_travel", "Z correction", "mm", -1, 1, 0 },
     [F_Feed]      = { "_probe_feed", "Search", "mm/min", 10, 2000, 300 },
     [F_Slow]      = { "_probe_slow_feed", "Second touch", "mm/min", 5, 500, 50 },
     [F_BackOff]   = { "_probe_back_off", "Back off between touches", "mm", 0.2, 10, 2 },
@@ -91,7 +101,34 @@ static HWND page, edits[F_Fields], categories[Cats], pictures[9], btn_outside, b
 static int row_of[F_Fields];        // row of each field in its column, -1: not shown
 static int category, selected = 6, center = Bore, dim = Outside_Length, angle, along, result_category, page_top, width, height, result_y;
 static bool visible, loading, inside, top = true, hand_test = true;
-static double ball_x, ball_y, z_travel;     // as calibrated; the ball diameter until then
+
+// The styli of the 3D probe, in a file of their own: a name does not fit in a macro. The fields
+// show the current one.
+#define STYLI_FILE  "probe_styli.txt"
+#define STYLI       6
+#define NAME_LEN    18
+typedef struct {
+    char name[NAME_LEN + 1];
+    double ball;                // diameter as sold
+    double ball_x, ball_y;      // as it measures, 0: not calibrated
+    double z;                   // Z travel before it triggers
+    double feed;                // second touch when X Y were calibrated
+} stylus_t;
+static stylus_t styli[STYLI];
+static int styli_n, stylus;
+static char styli_text[STYLI * 100 + 200];  // as in the file
+
+// Calibration: a workpiece of known size, touched twice with the spindle turned by hand in between
+enum { Shape_Bore, Shape_Round, Shape_Block, Shapes };
+static const char *const shape_names[Shapes] = { "Bore, ring", "Round part", "Block" };
+static bool cal_z;                  // the Z part of the page
+static int cal_shape;
+static int cal_runs, cal_run;       // runs done, run asked: 0 first, 1 after the half turn
+static double cal_centre[2][2], cal_ball[2][2];
+static bool z_touched, z_done;      // the probe has touched the surface; the cutter as well
+static double z_surface, z_at[2], z_value;
+static HWND btn_styli[STYLI], btn_new, btn_delete, btn_cal[2], btn_shape[Shapes], btn_surface, btn_shim, btn_save, btn_again, edit_name;
+static int col_x[F_Fields];         // left end of each row
 static bool info_ok, machine_ok;
 static probe_state_info_t info;
 static atc_machine_t machine;
@@ -181,6 +218,99 @@ static bool take (int field, double *v)
     return atc_take(edits[field], v) == 1 && *v >= fields[field].min && *v <= fields[field].max;
 }
 
+static void drop_calibration (void)
+{
+    cal_runs = 0;
+    z_touched = z_done = false;
+}
+
+static void show_stylus (void)
+{
+    loading = true;
+    put(F_Ball, styli[stylus].ball);
+    put(F_ZTravel, styli[stylus].z);
+    SetWindowTextA(edit_name, styli[stylus].name);
+    for(int i = 0; i < styli_n; i++)
+        SetWindowTextA(btn_styli[i], styli[i].name);
+    loading = false;
+}
+
+// Without the file: one stylus, with the ball diameter of P610.macro
+static void load_styli (void)
+{
+    char path[MAX_PATH * 2], line[160];
+    stylus_t s;
+    FILE *f;
+    int current = 0;
+
+    styli_n = stylus = 0;
+    *styli_text = 0;
+    if(atc_sd_path(path, sizeof(path), STYLI_FILE) && (f = fopen(path, "r"))) {
+        while(fgets(line, sizeof(line), f)) {
+            memset(&s, 0, sizeof(s));
+            if(sscanf(line, "stylus %lf %lf %lf %lf %lf %18[^\r\n]", &s.ball, &s.ball_x, &s.ball_y, &s.z, &s.feed, s.name) == 6 && styli_n < STYLI &&
+                s.ball >= fields[F_Ball].min && s.ball <= fields[F_Ball].max && fabs(s.z) <= 1 && fabs(s.ball_x - s.ball) <= s.ball && fabs(s.ball_y - s.ball) <= s.ball)
+                styli[styli_n++] = s;
+            else
+                sscanf(line, "current %d", &current);
+        }
+        fclose(f);
+    }
+    if(!styli_n) {
+        memset(&styli[0], 0, sizeof(styli[0]));
+        strcpy(styli[0].name, "Stylus 1");
+        if(!take(F_Ball, &styli[0].ball))
+            styli[0].ball = fields[F_Ball].preset;
+        if(!take(F_ZTravel, &styli[0].z))
+            styli[0].z = 0;
+        styli_n = 1;
+    }
+    if(current > 0 && current < styli_n)
+        stylus = current;
+    show_stylus();
+}
+
+// What is typed for the current stylus, then the file when something has changed
+static bool save_styli (void)
+{
+    stylus_t *s = &styli[stylus];
+    char path[MAX_PATH * 2], tmp[MAX_PATH * 2 + 8], text[sizeof(styli_text)], name[NAME_LEN + 1];
+    double v;
+
+    if(!styli_n)
+        return true;
+    if(take(F_Ball, &v) && fabs(v - s->ball) > 0.0004) {
+        s->ball = v;            // another ball: what was measured with the old one is void
+        s->ball_x = s->ball_y = s->feed = 0;
+        cal_runs = 0;
+    }
+    if(take(F_ZTravel, &v) && fabs(v - s->z) > 0.0004)
+        s->z = v;
+    GetWindowTextA(edit_name, name, sizeof(name));
+    if(strspn(name, " ") < strlen(name)) {
+        strcpy(s->name, name + strspn(name, " "));
+        SetWindowTextA(btn_styli[stylus], s->name);
+    }
+
+    size_t n = (size_t)snprintf(text, sizeof(text), "; GRBL2MACH: styli of the 3D probe, written by the Probing tab (mm)\n; ball, as measured in X, in Y (0: not calibrated), Z correction, feed, name\ncurrent %d\n", stylus);
+    for(int i = 0; i < styli_n && n < sizeof(text); i++)
+        n += (size_t)snprintf(text + n, sizeof(text) - n, "stylus %.4f %.4f %.4f %.4f %.1f %s\n", styli[i].ball, styli[i].ball_x, styli[i].ball_y, styli[i].z, styli[i].feed, styli[i].name);
+    if(!strcmp(text, styli_text))
+        return true;
+    if(!atc_sd_path(path, sizeof(path), STYLI_FILE))
+        return false;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if(!f)
+        return false;
+    bool ok = fputs(text, f) >= 0;
+    ok = !fclose(f) && ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if(ok)
+        strcpy(styli_text, text);
+
+    return ok;
+}
+
 static bool sd_file (char *path, size_t size, const char *name)
 {
     return atc_sd_path(path, size, name) && GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES;
@@ -214,11 +344,8 @@ static void load_page (void)
         top = v != 0;
     if(atc_config_get(&cfg, "_probe_hand_test", &v))
         hand_test = v != 0;
-    ball_x = ball_y = z_travel = 0;
-    atc_config_get(&cfg, "_probe_ball_x", &ball_x);
-    atc_config_get(&cfg, "_probe_ball_y", &ball_y);
-    atc_config_get(&cfg, "_probe_z_travel", &z_travel);
     atc_config_free(&cfg);
+    load_styli();
     loading = false;
 }
 
@@ -242,7 +369,7 @@ static void save_settings (void)
         atc_config_free(&before);
     }
     atc_config_free(&cfg);
-    if(!ok)
+    if(!save_styli() || !ok)
         say(Msg_Bad, "The settings could not be written in the SD folder.");
 }
 
@@ -277,20 +404,30 @@ static void drop_result (void)
 
 static bool is_round (void)
 {
-    return center == Bore || center == Boss;
+    return category == Cat_Setup ? cal_shape != Shape_Block : center == Bore || center == Boss;
 }
 
 // The probe is put in the hole by hand, at the depth to touch
 static bool starts_inside (void)
 {
     return category == Cat_Centers ? center == Bore || center == Pocket : category == Cat_Dims ? dim == Inside_Width :
-           category == Cat_Edges && inside && !is_top_only();
+           category == Cat_Setup ? !cal_z && cal_shape == Shape_Bore : category == Cat_Edges && inside && !is_top_only();
 }
 
 static bool field_used (int field)
 {
     if(field >= F_Ball)
         return category == Cat_Setup;
+    if(category == Cat_Setup) switch(field) {
+        case F_KnownD: return !cal_z && is_round();
+        case F_KnownX:
+        case F_KnownY: return !cal_z && !is_round();
+        case F_Down:
+        case F_Clearance: return !cal_z && !starts_inside();
+        case F_Search: return true;
+        case F_Shim: return cal_z;
+        default: return false;
+    }
     if(category == Cat_Centers) switch(field) {
         case F_Diameter: return is_round();
         case F_SizeX:
@@ -314,6 +451,10 @@ static bool field_used (int field)
     if(category != Cat_Edges)
         return false;
     switch(field) {
+        case F_KnownD:
+        case F_KnownX:
+        case F_KnownY:
+        case F_Shim:
         case F_Spread:
         case F_Length:
         case F_Width:
@@ -334,7 +475,8 @@ static bool field_used (int field)
 static bool start_cycle (void)
 {
     static const side_t no_side = { 0, 0, "" };
-    const bool centers = category == Cat_Centers, height_diff = is_height(), length = category == Cat_Dims && !height_diff,
+    const bool calib = category == Cat_Setup && !cal_z, surface = category == Cat_Setup && cal_z;
+    const bool centers = category == Cat_Centers || calib, height_diff = is_height(), length = category == Cat_Dims && !height_diff,
                edge_angle = category == Cat_Angle;
     const side_t *s = edge_angle ? &sides[angle_sides[angle]] : category != Cat_Edges ? &no_side : &sides[selected];
     double v[F_Fields];
@@ -342,7 +484,7 @@ static bool start_cycle (void)
     probe_cycle_t c = { .side_x = s->x, .side_y = s->y, .inside = starts_inside(), .hand_test = hand_test, .pockets = pockets };
 
     c.kind = centers ? Cycle_Center : length ? Cycle_Length : edge_angle ? Cycle_Angle : Cycle_Edge;
-    c.top = height_diff || (category == Cat_Edges && (is_top_only() || (top && !c.inside)));
+    c.top = height_diff || surface || (category == Cat_Edges && (is_top_only() || (top && !c.inside)));
     if(length) {
         c.side_x = along == 0;
         c.side_y = along == 1;
@@ -364,7 +506,7 @@ static bool start_cycle (void)
         return refuse(-1, "The machine must be at rest.");
 
     double r = v[F_Ball] / 2;
-    const bool beside = !c.inside && !is_top_only() && !height_diff;     // goes down beside the workpiece
+    const bool beside = !c.inside && !is_top_only() && !height_diff && !surface;     // goes down beside the workpiece
     if(beside && v[F_Search] <= v[F_Clearance] + r)
         return refuse(F_Search, "Search distance: it must be longer than the clearance, or the probe never reaches the edge.");
     const int side[2] = { s->x, s->y };
@@ -387,12 +529,14 @@ static bool start_cycle (void)
         }
     }
     if(centers || length) {
-        const int first = length ? (dim == Outside_Length ? F_Length : F_Width) : is_round() ? F_Diameter : F_SizeX;
-        const double size[2] = { v[first], length ? v[first] : is_round() ? v[F_Diameter] : v[F_SizeY] };
+        const int first = length ? (dim == Outside_Length ? F_Length : F_Width) : calib ? (is_round() ? F_KnownD : F_KnownX) : is_round() ? F_Diameter : F_SizeX;
+        const double size[2] = { v[first], length || is_round() ? v[first] : v[calib ? F_KnownY : F_SizeY] };
         c.round = centers && is_round();
         c.size[0] = (float)size[0];
         c.size[1] = (float)(length ? 0 : size[1]);
-        c.passes = (int)lround(v[F_Passes]);
+        c.apart = calib;
+        c.passes = calib ? 2 :      // (the second one goes through the center in X too)
+                            (int)lround(v[F_Passes]);
         if(c.inside && fmin(size[0], size[1]) <= 2 * r + 1)
             return refuse(first, "The probe ball does not fit in there.");
         for(int a = 0; a < 2; a++) {
@@ -422,9 +566,10 @@ static bool start_cycle (void)
     c.search = (float)v[F_Search];
     c.inset = (float)v[F_Inset];
     c.top_search = (float)fmin(v[F_Search], room);
-    c.ball_x = (float)(ball_x > 0 ? ball_x : v[F_Ball]);
-    c.ball_y = (float)(ball_y > 0 ? ball_y : v[F_Ball]);
-    c.z_travel = (float)z_travel;
+    // A calibration measures with the ball as sold, whatever was found before
+    c.ball_x = (float)(styli[stylus].ball_x > 0 && !calib ? styli[stylus].ball_x : v[F_Ball]);
+    c.ball_y = (float)(styli[stylus].ball_y > 0 && !calib ? styli[stylus].ball_y : v[F_Ball]);
+    c.z_travel = (float)(surface ? 0 : v[F_ZTravel]);
     c.feed = (float)v[F_Feed];
     c.slow_feed = (float)v[F_Slow];
     c.back_off = (float)v[F_BackOff];
@@ -484,6 +629,132 @@ static bool z_refused (void)
     return have_result && info.has[2] && !info.zero_z && !is_height();
 }
 
+// Inside, a probe that triggers late sees the hole too large; outside, the part too small
+static void calibration_done (void)
+{
+    const double ball = styli[stylus].ball;
+    double known[2];
+    char text[200];
+
+    if(cal_z) {
+        z_surface = info.at[2] - info.tool.length;
+        z_at[0] = machine.pos[0];
+        z_at[1] = machine.pos[1];
+        z_touched = true;
+        z_done = false;
+        say(Msg_Good, "Surface touched. Now fit a cutter, measured (M6 or Tool), and bring it down on the shim at the same place.");
+        return;
+    }
+    if(is_round() ? !take(F_KnownD, &known[0]) : !take(F_KnownX, &known[0]) || !take(F_KnownY, &known[1]))
+        return;
+    if(is_round())
+        known[1] = known[0];
+    for(int a = 0; a < 2; a++) {
+        double late = starts_inside() ? info.size[a] - known[a] : known[a] - info.size[a];
+        cal_ball[cal_run][a] = ball - late;
+        cal_centre[cal_run][a] = info.at[a];
+        if(fabs(late) > 0.5 || ball - late <= 0) {
+            cal_runs = 0;
+            snprintf(text, sizeof(text), "%.3f mm read in %c for %.3f mm: check the known size and the ball diameter.", info.size[a], 'X' + a, known[a]);
+            say(Msg_Bad, text);
+            return;
+        }
+    }
+    cal_runs = cal_run + 1;
+    printf("[probe] calibration %d: ball %.3f x %.3f", cal_runs, cal_ball[cal_run][0], cal_ball[cal_run][1]);
+    if(cal_run)
+        printf(", off center by %.3f", hypot(cal_centre[1][0] - cal_centre[0][0], cal_centre[1][1] - cal_centre[0][1]) / 2);
+    printf("\n");
+    say(Msg_Good, cal_run ? "Done. An edge or a center can be off by as much as the ball is off center. Reduce it with the screws of the probe." :
+                            "Done. Save it, or turn the spindle by half a turn by hand and measure again to see how far the ball is off center.");
+}
+
+// The cutter rests on the shim: with both lengths known, the probe should have read the same surface
+static void shim_touched (void)
+{
+    double shim;
+    char text[160];
+
+    if(!z_touched || !atc_link_get(&machine) || !machine.homed || !machine.idle || !info.tool.measured) {
+        say(Msg_Bad, "The machine must be at rest, with a cutter that has been measured (M6 or Tool).");
+        return;
+    }
+    if(!take(F_Shim, &shim)) {
+        refuse(F_Shim, "Shim thickness: a value from 0 to 50 mm is needed.");
+        return;
+    }
+    if(hypot(machine.pos[0] - z_at[0], machine.pos[1] - z_at[1]) > 20) {
+        snprintf(text, sizeof(text), "Come back to where the probe touched: X%.1f Y%.1f (machine position).", z_at[0], z_at[1]);
+        say(Msg_Bad, text);
+        return;
+    }
+    z_value = machine.pos[2] - info.tool.length - shim - z_surface;
+    z_done = fabs(z_value) <= 1;
+    printf("[probe] calibration in Z: %.3f\n", z_value);
+    if(z_done)
+        say(Msg_Good, "Done. Save it to use it.");
+    else {
+        snprintf(text, sizeof(text), "%.3f mm between the probe and the cutter: check the shim, and that both were measured.", z_value);
+        say(Msg_Bad, text);
+    }
+}
+
+static void save_calibration (void)
+{
+    stylus_t *s = &styli[stylus];
+    char text[80];
+
+    if(cal_z)
+        put(F_ZTravel, z_value);
+    else {
+        s->ball_x = (cal_ball[0][0] + cal_ball[cal_runs - 1][0]) / 2;
+        s->ball_y = (cal_ball[0][1] + cal_ball[cal_runs - 1][1]) / 2;
+        if(!take(F_Slow, &s->feed))
+            s->feed = 0;
+    }
+    snprintf(text, sizeof(text), "Saved for %s.", s->name);
+    say(Msg_Good, text);
+    save_settings();
+}
+
+static void change_stylus (int id)
+{
+    save_settings();
+    if(id == ID_NEW) {
+        char name[NAME_LEN + 1];
+        bool used = true;
+        if(styli_n == STYLI)
+            return;
+        for(int n = 1; used; n++) {
+            snprintf(name, sizeof(name), "Stylus %d", n);
+            used = false;
+            for(int i = 0; i < styli_n; i++)
+                used = used || !strcmp(styli[i].name, name);
+        }
+        stylus = styli_n++;
+        memset(&styli[stylus], 0, sizeof(styli[0]));
+        strcpy(styli[stylus].name, name);
+        styli[stylus].ball = fields[F_Ball].preset;
+    } else if(id == ID_DELETE) {
+        char text[120];
+        if(styli_n < 2)
+            return;
+        snprintf(text, sizeof(text), "Delete %s and its calibration?", styli[stylus].name);
+        if(MessageBoxA(page, text, "GRBL2MACH", MB_OKCANCEL | MB_ICONQUESTION) != IDOK)
+            return;
+        memmove(&styli[stylus], &styli[stylus + 1], (size_t)(--styli_n - stylus) * sizeof(styli[0]));
+        if(stylus == styli_n)
+            stylus--;
+    } else
+        stylus = id - ID_STYLUS;
+    // What was measured was measured with the other one
+    drop_calibration();
+    drop_result();
+    show_stylus();
+    save_settings();
+    say(Msg_Info, "");
+}
+
 static void show_outcome (void)
 {
     char text[120];
@@ -495,7 +766,10 @@ static void show_outcome (void)
                 have_touch[touch_index] = true;
                 touch_z[touch_index] = info.at[2];
             }
-            if(result_category == Cat_Tool) {
+            if(result_category == Cat_Setup) {
+                have_result = false;
+                calibration_done();
+            } else if(result_category == Cat_Tool) {
                 have_result = false;
                 snprintf(text, sizeof(text), "T%d measured, length %.3f mm. The work zero has not changed.", info.tool.tool, info.tool.length);
                 say(Msg_Good, text);
@@ -557,6 +831,13 @@ void probing_page_command (int id, int code)
             redraw();
         return;
     }
+    if(id == ID_NAME) {
+        if(code == EN_KILLFOCUS && !loading)
+            save_settings();
+        if(code == EN_KILLFOCUS || code == EN_SETFOCUS)
+            redraw();
+        return;
+    }
     if(code != BN_CLICKED)
         return;
     if(info.running && id != ID_STOP)
@@ -577,7 +858,30 @@ void probing_page_command (int id, int code)
             selected = id - ID_PICTURE;
         drop_result();
         say(Msg_Info, "");
+    } else if((id >= ID_STYLUS && id < ID_STYLUS + STYLI) || id == ID_NEW || id == ID_DELETE)
+        change_stylus(id);
+    else if(id >= ID_SHAPE && id < ID_SHAPE + Shapes) {
+        cal_shape = id - ID_SHAPE;
+        cal_runs = 0;
+        say(Msg_Info, "");
     } else switch(id) {
+        case ID_CAL_XY:
+        case ID_CAL_Z:
+            cal_z = id == ID_CAL_Z;
+            say(Msg_Info, "");
+            break;
+        case ID_AGAIN:
+            cal_run = 1;
+            start_cycle();
+            break;
+        case ID_SURFACE:
+            if(!info.tool.measured || info.tool.tool <= pockets)
+                say(Msg_Todo, "Measure the probe first (Tool).");
+            else
+                start_cycle();
+            break;
+        case ID_SHIM: shim_touched(); break;
+        case ID_SAVE: save_calibration(); break;
         case ID_OUTSIDE:
         case ID_INSIDE:
             inside = id == ID_INSIDE;
@@ -608,7 +912,10 @@ void probing_page_command (int id, int code)
         case ID_TOOL_AGAIN: start_tool(same_tool()); break;
         case ID_TOOL_YES: tool_memory_restore(); break;
         case ID_TOOL_FORGET: tool_memory_forget(); break;
-        case ID_START: start_cycle(); break;
+        case ID_START:
+            cal_run = 0;
+            start_cycle();
+            break;
         case ID_STOP: probe_link_stop(); break;
         case ID_CLEAR: probe_link_clear(); break;
         case ID_ZERO:
@@ -920,6 +1227,7 @@ bool probing_page_accent (int id)
 {
     return id == ID_CATEGORY + category || (id == ID_OUTSIDE && !inside) || (id == ID_INSIDE && inside) ||
            id == ID_ALONG_X + along || (id == ID_START && IsWindowEnabled(btn_start)) ||
+           id == ID_STYLUS + stylus || id == (cal_z ? ID_CAL_Z : ID_CAL_XY) || id == ID_SHAPE + cal_shape ||
            (id == ID_TOOL_YES && IsWindowEnabled(btn_tool[2]));
 }
 
@@ -995,6 +1303,75 @@ static int result_lines (line_t lines[5])
     return n;
 }
 
+// Probe setup: from the top of its columns, in pixels at 96 dpi. Left: the styli, then the speeds.
+// Right: the calibration.
+#define SET_STYLI       30
+#define SET_NAME        100
+#define SET_STATE       (SET_NAME + 3 * ROW_H)
+#define SET_SPEEDS      (SET_STATE + 26)
+#define SET_CHECK       (SET_SPEEDS + TITLE_H + 3 * ROW_H + 2)
+#define CAL_SHAPES      34
+#define CAL_HINT        66
+#define CAL_ROWS        108
+#define CAL_Z_1         100
+#define CAL_Z_ROWS      136
+#define CAL_Z_2         (CAL_Z_ROWS + 2 * ROW_H + 24)
+
+static void place (HWND h, int x, int y, int w, int height_px, bool on)
+{
+    MoveWindow(h, x, column_y() + gui_px(y), w, height_px, TRUE);
+    ShowWindow(h, visible && on ? SW_SHOW : SW_HIDE);
+    InvalidateRect(h, NULL, FALSE);
+}
+
+static bool cal_result (void)
+{
+    return category == Cat_Setup && (cal_z ? z_done : cal_runs > 0);
+}
+
+static void arrange_setup (void)
+{
+    const bool on = category == Cat_Setup, xy = on && !cal_z, z = on && cal_z && changer_on;
+    int x0 = gui_px(MARGIN), lw = left_w(), rx = right_x(), gap = gui_px(GAP), w = (lw - 2 * gap) / 3, below = CAL_ROWS;
+    static const int left[] = { F_Ball, F_ZTravel, F_Feed, F_Slow, F_BackOff }, left_y[] = { SET_NAME + ROW_H, SET_NAME + 2 * ROW_H,
+                     SET_SPEEDS + TITLE_H, SET_SPEEDS + TITLE_H + ROW_H, SET_SPEEDS + TITLE_H + 2 * ROW_H };
+    static const int right[] = { F_KnownD, F_KnownX, F_KnownY, F_Shim, F_Down, F_Clearance, F_Search };
+
+    if(on) {
+        if(cal_z)
+            below = CAL_Z_ROWS;
+        for(int i = 0; i < 5; i++) {
+            row_of[left[i]] = column_y() + gui_px(left_y[i]);
+            col_x[left[i]] = x0;
+        }
+        for(int i = 0; i < 7; i++)
+            if(field_used(right[i]) && (xy || z)) {
+                row_of[right[i]] = column_y() + gui_px(below);
+                col_x[right[i]] = rx;
+                below += ROW_H;
+            }
+        result_y = column_y() + gui_px(cal_z ? CAL_Z_2 + 40 : below + 8);
+    }
+    for(int i = 0; i < STYLI; i++)
+        place(btn_styli[i], x0 + (i % 3) * (w + gap), SET_STYLI + (i / 3) * 34, w, gui_px(28), on && i < styli_n);
+    place(btn_new, x0 + lw - gui_px(2 * 72 + GAP), -2, gui_px(72), gui_px(26), on && styli_n < STYLI);
+    place(btn_delete, x0 + lw - gui_px(72), -2, gui_px(72), gui_px(26), on && styli_n > 1);
+    place(edit_name, x0 + lw - gui_px(200) + gui_px(6), SET_NAME + (ROW_H - 17) / 2, gui_px(200 - 12), gui_px(17), on);
+    place(btn_cal[0], rx + gui_px(110), -2, gui_px(70), gui_px(26), on);
+    place(btn_cal[1], rx + gui_px(110 + 78), -2, gui_px(70), gui_px(26), on);
+    for(int i = 0; i < Shapes; i++)
+        place(btn_shape[i], rx + i * gui_px(104), CAL_SHAPES, gui_px(96), gui_px(26), xy);
+    place(btn_surface, rx, CAL_Z_1, gui_px(200), gui_px(30), z);
+    place(btn_shim, rx, CAL_Z_2, gui_px(230), gui_px(30), z);
+    int by = 8 + TITLE_H + 4 + (cal_z ? 1 : cal_runs > 1 ? 3 : 2) * RESULT_ROW, bx = rx + gui_px(24 + 16);
+    MoveWindow(btn_save, bx, result_y + gui_px(by), gui_px(90), gui_px(28), TRUE);
+    MoveWindow(btn_again, bx + gui_px(98), result_y + gui_px(by), gui_px(170), gui_px(28), TRUE);
+    ShowWindow(btn_save, visible && cal_result() ? SW_SHOW : SW_HIDE);
+    ShowWindow(btn_again, visible && cal_result() && !cal_z ? SW_SHOW : SW_HIDE);
+    InvalidateRect(btn_save, NULL, FALSE);
+    InvalidateRect(btn_again, NULL, FALSE);
+}
+
 // Places the controls of the category and the picture selected
 static void arrange (void)
 {
@@ -1032,21 +1409,20 @@ static void arrange (void)
     int fx = cycles ? rx : x0, check_y = 0, y = rows_y();
     for(int i = 0; i < F_Fields; i++) {
         row_of[i] = -1;
+        col_x[i] = fx;
         if(i == F_Inset && with_check) {
             check_y = y + rows * gui_px(ROW_H);
             y += gui_px(CHECK_H + 2);
         }
-        if(field_used(i)) {
+        if(cycles && field_used(i)) {
             row_of[i] = y + rows * gui_px(ROW_H);
             rows++;
-            MoveWindow(edits[i], fx + lw - gui_px(FIELD_W + UNIT_W) + gui_px(6), row_of[i] + (gui_px(ROW_H) - text_h) / 2, gui_px(FIELD_W - 12), text_h, TRUE);
         }
-        ShowWindow(edits[i], visible && row_of[i] >= 0 ? SW_SHOW : SW_HIDE);
     }
     MoveWindow(chk_top, rx, check_y, lw, gui_px(CHECK_H), TRUE);
     ShowWindow(chk_top, with_check ? show : SW_HIDE);
     int below = y + rows * gui_px(ROW_H);
-    MoveWindow(chk_hand, x0, below + gui_px(8), lw, gui_px(CHECK_H), TRUE);
+    MoveWindow(chk_hand, x0, column_y() + gui_px(SET_CHECK), lw, gui_px(CHECK_H), TRUE);
     ShowWindow(chk_hand, category == Cat_Setup ? show : SW_HIDE);
     InvalidateRect(chk_top, NULL, FALSE);
     InvalidateRect(chk_hand, NULL, FALSE);
@@ -1058,6 +1434,12 @@ static void arrange (void)
     if(height_diff)
         below += gui_px(8 + 30 + 4);
     result_y = below + gui_px(8);
+    arrange_setup();
+    for(int i = 0; i < F_Fields; i++) {
+        if(row_of[i] >= 0)
+            MoveWindow(edits[i], col_x[i] + lw - gui_px(FIELD_W + UNIT_W) + gui_px(6), row_of[i] + (gui_px(ROW_H) - text_h) / 2, gui_px(FIELD_W - 12), text_h, TRUE);
+        ShowWindow(edits[i], visible && row_of[i] >= 0 ? SW_SHOW : SW_HIDE);
+    }
     int measured = result_lines(lines);
     MoveWindow(btn_zero, rx + gui_px(24 + 16), result_y + gui_px(8 + TITLE_H + 4) + measured * gui_px(RESULT_ROW), gui_px(200), gui_px(28), TRUE);
     ShowWindow(btn_zero, cycles && !dims && !angles && have_result ? show : SW_HIDE);
@@ -1074,8 +1456,8 @@ static void arrange (void)
     int by = height - gui_px(ATC_FOOTER_H) + gui_px((ATC_FOOTER_H - 30) / 2), bx = x0 + gui_px(tool_page ? -108 : hand_test ? 186 : 0);
     MoveWindow(btn_start, bx, by, gui_px(100), gui_px(30), TRUE);
     MoveWindow(btn_stop, bx + gui_px(108), by, gui_px(80), gui_px(30), TRUE);
-    ShowWindow(btn_start, cycles && !height_diff ? show : SW_HIDE);
-    ShowWindow(btn_stop, cycles || (tool_page && changer_on) ? show : SW_HIDE);
+    ShowWindow(btn_start, (cycles && !height_diff) || (category == Cat_Setup && !cal_z) ? show : SW_HIDE);
+    ShowWindow(btn_stop, cycles || category == Cat_Setup || (tool_page && changer_on) ? show : SW_HIDE);
     // Far from Stop: a double click there must not release the machine
     MoveWindow(btn_clear, width - gui_px(MARGIN + CLEAR_W), by, gui_px(CLEAR_W), gui_px(30), TRUE);
     ShowWindow(btn_clear, info_ok && info.down ? show : SW_HIDE);
@@ -1104,6 +1486,10 @@ static void update_controls (void)
         SetWindowTextA(btn_tool[3], no);
     EnableWindow(btn_start, can_start);
     EnableWindow(btn_touch[0], can_start);
+    EnableWindow(btn_surface, can_start);
+    EnableWindow(btn_again, can_start);
+    EnableWindow(btn_save, !running);
+    EnableWindow(btn_shim, free_now && !info.tool.asked && z_touched && info.tool.measured);
     EnableWindow(btn_touch[1], can_start);
     EnableWindow(btn_stop, running);
     axes_text(axes, sizeof(axes));
@@ -1168,6 +1554,66 @@ static void paint_tool (HDC dc)
     }
 }
 
+static void paint_setup (HDC dc)
+{
+    const palette_t *p = gui_palette();
+    const stylus_t *s = &styli[stylus];
+    int x = gui_px(MARGIN), cy = column_y(), lw = left_w(), rx = right_x(), h = gui_px(TITLE_H);
+    char text[240];
+    double slow;
+
+    gui_text(dc, true, p->text, "Stylus", x, cy, lw, h, 0);
+    int fx = x + lw - gui_px(200), fy = cy + gui_px(SET_NAME + (ROW_H - FIELD_H) / 2);
+    gui_text(dc, false, p->text, "Name", x, cy + gui_px(SET_NAME), gui_px(100), gui_px(ROW_H), 0);
+    gui_fill(dc, fx, fy, gui_px(200), gui_px(FIELD_H), GetFocus() == edit_name ? p->accent : p->line);
+    gui_fill(dc, fx + 1, fy + 1, gui_px(200) - 2, gui_px(FIELD_H) - 2, p->surface);
+    bool old_feed = s->ball_x > 0 && s->feed > 0 && take(F_Slow, &slow) && fabs(slow - s->feed) > 0.5;
+    if(s->ball_x <= 0)
+        snprintf(text, sizeof(text), "X Y: not calibrated");
+    else if(old_feed)
+        snprintf(text, sizeof(text), "X Y: calibrated at %g mm/min, do it again", s->feed);
+    else
+        snprintf(text, sizeof(text), "X Y: calibrated, ball %.3f x %.3f mm", s->ball_x, s->ball_y);
+    gui_text(dc, false, s->ball_x <= 0 || old_feed ? p->warn : p->accent, text, x, cy + gui_px(SET_STATE), lw, h, DT_END_ELLIPSIS);
+    gui_text(dc, true, p->text, "Speeds, for all styli", x, cy + gui_px(SET_SPEEDS), lw, h, 0);
+
+    gui_text(dc, true, p->text, "Calibration", rx, cy, gui_px(108), h, 0);
+    if(!cal_z)
+        paragraph(dc, p->muted, cal_shape == Shape_Bore ? "Before Start: put the probe in the hole, roughly centered, already down at the depth to touch." :
+                                "Before Start: put the probe above the middle of the part, about 5 mm over it.", rx, cy + gui_px(CAL_HINT), lw, gui_px(HINT_H));
+    else if(!changer_on)
+        paragraph(dc, p->muted, "Needs the tool length sensor and the tool changer (ATC tab). Without them, type the Z correction on the left: how much lower than "
+                                "the surface the probe triggers.", rx, cy + gui_px(CAL_SHAPES), lw, gui_px(80));
+    else {
+        paragraph(dc, p->muted, "Measure the probe (Tool), put it a few mm above a flat surface and touch it. Then fit a measured cutter and bring it down on a shim, "
+                                "at the same place.", rx, cy + gui_px(CAL_SHAPES), lw, gui_px(64));
+        if(z_touched) {
+            snprintf(text, sizeof(text), "Touched at X%.1f Y%.1f (machine position)", z_at[0], z_at[1]);
+            gui_text(dc, false, p->accent, text, rx, cy + gui_px(CAL_Z_2 - 24), lw, gui_px(22), DT_END_ELLIPSIS);
+        }
+    }
+    if(!cal_result())
+        return;
+
+    const int rows = cal_z ? 1 : cal_runs > 1 ? 3 : 2;
+    int bx = rx + gui_px(24), bw = lw - gui_px(24), y = result_y + gui_px(8);
+    gui_fill(dc, bx, result_y, bw, gui_px(8 + TITLE_H + 4 + 28 + 10 + rows * RESULT_ROW), p->dark ? RGB(43, 38, 24) : RGB(255, 247, 224));
+    gui_fill(dc, bx, result_y, gui_px(4), gui_px(8 + TITLE_H + 4 + 28 + 10 + rows * RESULT_ROW), p->warn);
+    gui_text(dc, true, p->warn, "Result", bx + gui_px(16), y, gui_px(100), h, 0);
+    y += h;
+    for(int i = 0; i < rows; i++, y += gui_px(RESULT_ROW)) {
+        const char *label = cal_z ? "Z correction" : i == 0 ? "Ball in X" : i == 1 ? "Ball in Y" : "Ball off center";
+        if(cal_z)
+            snprintf(text, sizeof(text), "%.3f mm", z_value);
+        else if(i < 2)
+            snprintf(text, sizeof(text), "%.3f mm", (cal_ball[0][i] + cal_ball[cal_runs - 1][i]) / 2);
+        else        // half of what the center has moved by
+            snprintf(text, sizeof(text), "%.3f mm", hypot(cal_centre[1][0] - cal_centre[0][0], cal_centre[1][1] - cal_centre[0][1]) / 2);
+        gui_text(dc, false, p->text, label, bx + gui_px(16), y, gui_px(130), gui_px(RESULT_ROW), 0);
+        gui_text(dc, true, p->warn, text, bx + gui_px(130), y, bw - gui_px(142), gui_px(RESULT_ROW), DT_RIGHT);
+    }
+}
+
 void probing_page_paint (HDC dc)
 {
     const palette_t *p = gui_palette();
@@ -1175,9 +1621,13 @@ void probing_page_paint (HDC dc)
     bool cycles = category < Cat_Tool, centers = category == Cat_Centers, dims = category == Cat_Dims, angles = category == Cat_Angle;
     int x = cycles ? rx : gui_px(MARGIN);
 
-    gui_text(dc, true, p->text, centers ? center_names[center] : dims ? dim_names[dim] : angles ? angle_names[angle] : cycles ? sides[selected].name : category == Cat_Tool ? "" : "3D probe, for all cycles", x, column_y(), lw, gui_px(TITLE_H), 0);
+    gui_text(dc, true, p->text, centers ? center_names[center] : dims ? dim_names[dim] : angles ? angle_names[angle] : cycles ? sides[selected].name : "", x, column_y(), lw, gui_px(TITLE_H), 0);
     if(category == Cat_Tool)
         paint_tool(dc);
+    else if(category == Cat_Setup)
+        paint_setup(dc);
+    else if(styli_n > 1)        // several: the one these measurements rely on
+        gui_text(dc, false, p->muted, styli[stylus].name, x + lw / 2, column_y(), lw - lw / 2, gui_px(TITLE_H), DT_RIGHT);
     if(cycles) {
         RECT r = { rx, column_y() + gui_px(TITLE_H), rx + lw, column_y() + gui_px(TITLE_H + HINT_H) };
         SelectObject(dc, gui_font(false));
@@ -1194,9 +1644,9 @@ void probing_page_paint (HDC dc)
     for(int i = 0; i < F_Fields; i++) {
         if(row_of[i] < 0)
             continue;
-        int fx = x + lw - gui_px(FIELD_W + UNIT_W), fy = row_of[i] + gui_px((ROW_H - FIELD_H) / 2);
+        int left = col_x[i], fx = left + lw - gui_px(FIELD_W + UNIT_W), fy = row_of[i] + gui_px((ROW_H - FIELD_H) / 2);
         const char *label = i == F_Inset ? (sides[selected].x && sides[selected].y ? "Inside the corner, X and Y" : "Inside the edge") : fields[i].label;
-        gui_text(dc, false, p->text, label, x, row_of[i], fx - x - gui_px(4), gui_px(ROW_H), DT_END_ELLIPSIS);
+        gui_text(dc, false, p->text, label, left, row_of[i], fx - left - gui_px(4), gui_px(ROW_H), DT_END_ELLIPSIS);
         gui_fill(dc, fx, fy, gui_px(FIELD_W), gui_px(FIELD_H), GetFocus() == edits[i] ? p->accent : p->line);
         gui_fill(dc, fx + 1, fy + 1, gui_px(FIELD_W) - 2, gui_px(FIELD_H) - 2, p->surface);
         gui_text(dc, false, p->muted, fields[i].unit, fx + gui_px(FIELD_W + 6), row_of[i], gui_px(i == F_Feed || i == F_Slow ? 80 : UNIT_W - 6), gui_px(ROW_H), 0);
@@ -1223,7 +1673,7 @@ void probing_page_paint (HDC dc)
     // Bottom: state of the probe, then the buttons, then the message
     int fy = height - gui_px(ATC_FOOTER_H), mx = gui_px(MARGIN);
     gui_fill(dc, 0, fy, width, 1, p->line);
-    if(cycles) {
+    if(cycles || category == Cat_Setup) {
         if(hand_test) {
             bool ok = info_ok && info.tested && !info.touching;
             gui_fill(dc, mx, fy + gui_px((ATC_FOOTER_H - 18) / 2), gui_px(18), gui_px(18), ok ? RGB(34, 165, 91) : RGB(220, 38, 38));
@@ -1263,6 +1713,7 @@ void probing_page_theme (void)
 {
     for(int i = 0; i < F_Fields; i++)
         InvalidateRect(edits[i], NULL, TRUE);
+    InvalidateRect(edit_name, NULL, TRUE);
 }
 
 void probing_page_timer (void)
@@ -1285,6 +1736,8 @@ void probing_page_timer (void)
         info = i;
     if(mok)
         machine = m;
+    if(machine_ok && !machine.homed)
+        drop_calibration();
     if(have_result && machine_ok && !machine.homed)
         drop_result();        // the machine position means nothing any more
     if(info.cycles != seen_cycles) {
@@ -1319,6 +1772,21 @@ void probing_page_create (HWND parent)
         SendMessageA(edits[i], WM_SETFONT, (WPARAM)gui_font(false), TRUE);
         row_of[i] = -1;
     }
+    for(int i = 0; i < STYLI; i++)
+        btn_styli[i] = atc_button("Stylus", ID_STYLUS + i);
+    btn_new = atc_button("New", ID_NEW);
+    btn_delete = atc_button("Delete", ID_DELETE);
+    edit_name = CreateWindowA("EDIT", "", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, parent, (HMENU)(INT_PTR)ID_NAME, inst, NULL);
+    SendMessageA(edit_name, EM_SETLIMITTEXT, NAME_LEN, 0);
+    SendMessageA(edit_name, WM_SETFONT, (WPARAM)gui_font(false), TRUE);
+    btn_cal[0] = atc_button("X Y", ID_CAL_XY);
+    btn_cal[1] = atc_button("Z", ID_CAL_Z);
+    for(int i = 0; i < Shapes; i++)
+        btn_shape[i] = atc_button(shape_names[i], ID_SHAPE + i);
+    btn_surface = atc_button("1. Touch the surface", ID_SURFACE);
+    btn_shim = atc_button("2. Cutter is on the shim", ID_SHIM);
+    btn_save = atc_button("Save", ID_SAVE);
+    btn_again = atc_button("Half turn done: again", ID_AGAIN);
     chk_hand = atc_button("Test the probe by hand before a measurement", ID_HAND_TEST);
     btn_zero = atc_button("Set zero", ID_ZERO);
     btn_start = atc_button("Start", ID_START);
