@@ -4,9 +4,9 @@
 # (GRBL2MACH_FAKE_WORKPIECE), homes it, then probes edges, corners and the top and compares with
 # where the workpiece is. Close any running GRBL2MACH window first (one window at a time).
 #
-# Usage: powershell -File tests\run_gui_probing.ps1 [-Part edges|round|rectangle|dimensions|all] [-OutDir folder]     (screenshots are saved there)
+# Usage: powershell -File tests\run_gui_probing.ps1 [-Part edges|round|rectangle|dimensions|angle|tool|all] [-OutDir folder]     (screenshots are saved there)
 
-param([ValidateSet("edges", "round", "rectangle", "dimensions", "all")] [string]$Part = "all", [string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
+param([ValidateSet("edges", "round", "rectangle", "dimensions", "angle", "tool", "all")] [string]$Part = "all", [string]$OutDir = "$env:TEMP\grbl2mach_gui_probing", [int]$Port = 23160)
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "sim_client.ps1")
@@ -15,8 +15,8 @@ $inv = [Globalization.CultureInfo]::InvariantCulture
 
 # control ids: see gui_win.c and gui_probing.c
 $Tab = 111; $Field = 300; $Category = 320; $Outside = 330; $Inside = 331; $Top = 332; $HandTest = 333; $Start = 334; $Stop = 335; $Zero = 336; $Clear = 337; $Picture = 340
-$F = @{ Diameter = 0; SizeX = 1; SizeY = 2; Length = 3; Width = 4; Down = 5; Clearance = 6; Corner = 7; Search = 8; Inset = 9; Passes = 10; Ball = 11; Feed = 12; Slow = 13; BackOff = 14 }
-$Centers = $Category + 1; $Dims = $Category + 2; $Setup = $Category + 3; $AlongX = 350; $AlongY = 351; $Touch1 = 352; $Touch2 = 353
+$F = @{ Diameter = 0; SizeX = 1; SizeY = 2; Length = 3; Width = 4; Spread = 5; Down = 6; Clearance = 7; Corner = 8; Search = 9; Inset = 10; Passes = 11; Ball = 12; Feed = 13; Slow = 14; BackOff = 15 }
+$Centers = $Category + 1; $Dims = $Category + 2; $Angle = $Category + 3; $Tool = $Category + 4; $Setup = $Category + 5; $ByHand = 354; $Again = 355; $Yes = 356; $Forget = 357; $AlongX = 350; $AlongY = 351; $Touch1 = 352; $Touch2 = 353
 $P = @{ BackLeft = 0; Back = 1; BackRight = 2; Left = 3; Top = 4; Right = 5; FrontLeft = 6; Front = 7; FrontRight = 8 }
 
 function Test-Enabled($w, [int]$id) { [W]::IsWindowEnabled([W]::GetDlgItem($w.H, $id)) }
@@ -49,11 +49,13 @@ function Test-Near([double]$a, [double]$b, [double]$tol = 0.006) { [math]::Abs($
 function Get-G54($s) { $m = [regex]::Match((Invoke-Line $s '$#'), "\[G54:([-0-9.]+),([-0-9.]+),([-0-9.]+)"); 1..3 | ForEach-Object { [double]::Parse($m.Groups[$_].Value, $inv) } }
 
 # Bridge and window on a workpiece given in machine mm: x0 y0 x1 y1 top. Homed, page open.
-function Start-Bridge([double[]]$piece, [string]$inside = "") {
+# -Again: with the EEPROM and the tool left by the last run
+function Start-Bridge([double[]]$piece, [string]$inside = "", [switch]$Again) {
     # controller steps = machine mm * 250 + where homing leaves the machine
     $v = @(($piece[0] * 250 + 1875), ($piece[1] * 250 + 1375), ($piece[2] * 250 + 1875), ($piece[3] * 250 + 1375), ($piece[4] * 250 + 875), 250) | ForEach-Object { [int]$_ }
     [Environment]::SetEnvironmentVariable("GRBL2MACH_FAKE_WORKPIECE", ($v -join ",") + $inside)
-    Remove-Item $eep, $hand -Force -ErrorAction SilentlyContinue
+    if (-not $Again) { Remove-Item $eep, $toolFile -Force -ErrorAction SilentlyContinue }
+    Remove-Item $hand -Force -ErrorAction SilentlyContinue
     Start-Process $exe -ArgumentList "--gui -n -e `"$eep`" -b NUL -s NUL -p $Port -f `"$(Join-Path $OutDir 'fake.log')`" -d `"$sd`" --rnr-in xhome=3low,yhome=3low,zhome=3low,probe=2" -WorkingDirectory $OutDir
     $script:w = Get-Window; $script:s = Connect-Bridge
     foreach ($l in '$22=9', '$23=0', '$44=4', '$45=1', '$46=2', '$24=200', '$25=1500', '$27=0.5', '$130=400', '$131=400', '$132=100', '$110=5000', '$111=5000', '$112=5000', '$120=500', '$121=500', '$122=500', '$452=1', '$450=5') { Invoke-Line $s $l | Out-Null }
@@ -65,7 +67,7 @@ function Stop-Bridge {
 
 if ([W]::FindWindowA("GRBL2MACH.Window", [NullString]::Value) -ne [IntPtr]::Zero) { throw "A GRBL2MACH window is open: close it first" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$sd = Join-Path $OutDir "SD"; $eep = Join-Path $OutDir "test.eep"; $hand = Join-Path $OutDir "hand"
+$sd = Join-Path $OutDir "SD"; $eep = Join-Path $OutDir "test.eep"; $hand = Join-Path $OutDir "hand"; $toolFile = Join-Path $OutDir "test.tool"
 Remove-Item $sd -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $sd | Out-Null
 $exe = (Resolve-Path $script:SimExe).Path
@@ -231,6 +233,97 @@ try {
     Check ((Test-Near $m[0] -150) -and (Test-Near $m[1] -125) -and (Test-Near $m[2] -45)) "ends halfway, nothing moved in Z"
     Set-Field $w Width "10"; Set-Field $w Search "5"; $r = Invoke-Cycle $w; $m = Get-MPos (Wait-State $s "Idle")
     Check ($r -match "nothing touched in Y" -and (Test-Near $m[1] -125)) "faces too far: $r, back halfway"
+    Stop-Bridge
+    }
+    if ($Part -in "angle", "all") {
+    # the four edges of a turned block: same angle, same sign. The ball size given is wrong on purpose.
+    foreach ($turn in 1.2, -0.4) {
+        "=== window: edge angle, block 80 x 50 turned by $turn degrees"
+        Start-Bridge @(-200, -150, -120, -100, -40) ",0,$([int](-40 * 250 + 875)),$([int]($turn * 1000))"
+        Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+        Click $w $Tab; Click $w $Setup; Set-Field $w Feed "1500"; Set-Field $w Slow "300"; Set-Field $w Ball "3"; Click $w $Angle
+        Set-Field $w Spread "40"; Touch-ByHand; Move-To $s "Z-35"
+        $i = 0
+        foreach ($e in @{ N = "front"; X = -160; Y = -150 }, @{ N = "back"; X = -160; Y = -100 }, @{ N = "left"; X = -200; Y = -125 }, @{ N = "right"; X = -120; Y = -125 }) {
+            Click $w ($Picture + $i); $i++; Move-To $s "X$($e.X) Y$($e.Y)"; Invoke-GCode $s "G20 G91"; Read-Sim $s | Out-Null
+            $r = Invoke-Cycle $w; $traffic = Read-Sim $s; $m = Get-MPos (Wait-State $s "Idle"); $modes = Invoke-Line $s '$G'
+            Save-Shot $w "a_$($e.N)_$turn"
+            $v = [regex]::Match($r, "angle (-?[0-9.]+), ([0-9.]+) out"); $a = [double]::Parse("0" + $v.Groups[1].Value.TrimStart("-"), $inv); if ($v.Groups[1].Value -like "-*") { $a = -$a }
+            $out = [double]::Parse("0" + $v.Groups[2].Value, $inv)
+            Check ((Test-Near $a $turn 0.015) -and (Test-Near $out (40 * [math]::Tan([math]::Abs($turn) * [math]::PI / 180)) 0.01)) "$($e.N) edge: $r"
+            Check ((Test-Near $m[0] $e.X) -and (Test-Near $m[1] $e.Y) -and (Test-Near $m[2] -35) -and $modes -match "G20" -and $modes -match "G91" -and $traffic -notmatch "(?m)^(ok|error)") "ends where it started, G20 and G91 are back, no ok or error to the sender"
+            Invoke-GCode $s "G21 G90"
+        }
+        if ($turn -eq 1.2) {
+            $g = Get-G54 $s; [W]::PostMessageA([W]::GetDlgItem($w.H, $Zero), 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 400
+            Check ("$g" -eq "$(Get-G54 $s)") "an angle never changes the work zero"
+            # 60 mm on an edge of 50: the first touch falls beside the workpiece
+            Set-Field $w Spread "60"; $r = Invoke-Cycle $w; $m = Get-MPos (Wait-State $s "Idle"); Save-Shot $w "a_beside"
+            Check ($r -match "nothing touched in X" -and (Test-Near $m[2] -35)) "touches too far apart: $r, back up"
+            Set-Field $w Spread "900"; Touch-ByHand; $n = ([regex]::Matches((Get-LogText), "cycle started")).Count; Click $w $Start; Start-Sleep -Milliseconds 400
+            Check (([regex]::Matches((Get-LogText), "cycle started")).Count -eq $n) "touches outside the travel are refused"
+        }
+        Stop-Bridge
+    }
+    }
+    if ($Part -in "tool", "all") {
+    "=== window: tool page, tool changer on, sensor at Z-60, face of the nut at Z-75.7: any tool measures 15.7 mm"
+    [Environment]::SetEnvironmentVariable("GRBL2MACH_FAKE_TOOLSETTER", "5,$([int](-60 * 250 + 875))")
+    Copy-Item (Join-Path $PSScriptRoot "..\macros\atc\*.macro") $sd
+    $p600 = Join-Path $sd "P600.macro"
+    function Set-P600([string]$name, [string]$v) { [IO.File]::WriteAllText($p600, [regex]::Replace([IO.File]::ReadAllText($p600), "(?m)^(#<$name> = )[-0-9.]+", "`${1}$v")) }
+    Set-P600 _atc_nut_z "-75.7"; Set-P600 _atc_safe_z "-2"; Set-P600 _atc_measure_start_z "-30"; Set-P600 _atc_seek_feed "1500"; Set-P600 _atc_set_feed "200"
+    $piece = @(-200, -150, -120, -100, -40)
+    function Get-Tlo { [regex]::Match((Invoke-Line $s '$#'), "TLO:[-0-9.]+,[-0-9.]+,([-0-9.]+)").Groups[1].Value }
+    function Get-Tool { [regex]::Match((Invoke-Line $s '$G'), " T(\d+)").Groups[1].Value }
+    Start-Bridge $piece
+    Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null; Invoke-GCode $s "G10 L2 P9 X-60 Y-60"
+    Click $w $Tab; Click $w $Setup; Set-Field $w Feed "1500"; Set-Field $w Slow "300"; Click $w $Tool; Start-Sleep -Milliseconds 600; Save-Shot $w "t_empty"
+    Check ((Test-Enabled $w $ByHand) -and -not (Test-Enabled $w $Again)) "empty spindle: only a tool fitted by hand can be measured"
+    Click $w $Category; Save-Shot $w "t_hint"; Touch-ByHand; Move-To $s "X-199.2 Y-149.4"; Move-To $s "Z-35"
+    $r = Invoke-Cycle $w; Save-Shot $w "t_no_z"; Click $w $Zero; Start-Sleep -Milliseconds 300; $g = Get-G54 $s
+    Check ($r -match "Z-40" -and (Test-Near $g[0] -200) -and (Test-Near $g[1] -150) -and $g[2] -eq 0) "probe not measured: X and Y zero set, not Z (G54 = $g)"
+    Click $w ($Picture + $P.Top); Move-To $s "X-150 Y-125"; $r = Invoke-Cycle $w
+    Check (-not (Test-Enabled $w $Zero)) "top alone: no zero at all ($r)"
+    Click $w $Tool; Read-Sim $s | Out-Null; $r = Invoke-Cycle $w $ByHand; $traffic = Read-Sim $s; $m = Get-MPos (Wait-State $s "Idle"); Save-Shot $w "t_by_hand"
+    Check ($r -match "done T99 length 15\.70" -and (Get-Tool) -eq "99" -and (Test-Near ([double](Get-Tlo)) 15.7) -and (Test-Near $m[2] -2)) "fitted by hand: $r, applied"
+    Check ($traffic -notmatch "(?m)^(ok|error)") "the sender gets no ok or error it did not ask for"
+    Click $w $Category; Touch-ByHand; Move-To $s "X-150 Y-125"; Move-To $s "Z-35"; $r = Invoke-Cycle $w; Click $w $Zero; Start-Sleep -Milliseconds 300; $g = Get-G54 $s
+    Check ((Test-Near $g[2] -55.7 0.01)) "probe measured: Z zero set, less its length (G54 = $g)"
+    Invoke-GCode $s "M61 Q1;G49"; Click $w $Tool; $r = Invoke-Cycle $w $Again
+    Check ($r -match "done T1 length 15\.70" -and (Get-Tool) -eq "1") "same tool: the number is kept ($r)"
+    Click $w $Category; Touch-ByHand; Move-To $s "X-150 Y-125"; Move-To $s "Z-35"; $r = Invoke-Cycle $w; Save-Shot $w "t_rack_tool"
+    Check ($r -match "done Z-40" -and -not (Test-Enabled $w $Zero)) "T1 measured, but it is a tool of the rack: no Z zero with it"
+    Click $w $Tool
+    Set-P600 _atc_nut_z "-50"; Invoke-Line $s "G65 P600" | Out-Null; $r = Invoke-Cycle $w $Again; Save-Shot $w "t_no_touch"
+    Check ($r -match "touched nothing" -and (Wait-State $s "Alarm.*") -match "Alarm") "no contact: $r"
+    Set-P600 _atc_nut_z "-75.7"; Send-Sim $s ([string][char]0x18); Start-Sleep -Milliseconds 800; Invoke-Line $s '$X' | Out-Null; Invoke-Line $s "G65 P600" | Out-Null
+    $r = Invoke-Cycle $w $Again; Start-Sleep -Milliseconds 500; $f = [IO.File]::ReadAllText($toolFile)
+    Check ($r -match "done T1" -and $f -match "(?m)^1 15\.70") "measured again after the alarm, written in test.tool"
+    Stop-Bridge
+
+    "=== window: tool page, restarted with T1 in the spindle"
+    Start-Bridge $piece -Again; Start-Sleep -Milliseconds 600; Save-Shot $w "t_question"
+    Check ((Test-Enabled $w $Yes) -and (Get-LogText) -match "WARNING: T1 was in the spindle") "the window asks by itself"
+    Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+    $r = Invoke-Line $s "G53 G0 X-100"; $j = Invoke-Line $s '$J=G91 G21 X-3 F500'; Wait-State $s "Idle" | Out-Null; Touch-ByHand
+    Check ($r -match "error:15" -and $r -match "which tool" -and $j -match "ok") "a move of a program is refused, a jog runs"
+    Click $w $Category; $off = -not (Test-Enabled $w $Start); Save-Shot $w "t_start_off"; Click $w $Tool
+    Check $off "no probing cycle either"
+    Start-Sleep -Milliseconds 1200; Click $w $Yes; Start-Sleep -Milliseconds 600; Save-Shot $w "t_restored"
+    Check ((Get-Tool) -eq "1" -and (Test-Near ([double](Get-Tlo)) 15.7) -and (Invoke-Line $s "G53 G0 X-100") -match "ok") "Yes: T1 and its length are back, moves run"
+    Wait-State $s "Idle" | Out-Null; Stop-Bridge
+
+    Start-Bridge $piece -Again; Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+    $r = Invoke-Cycle $w $Again
+    Check ($r -match "done T1 length 15\.70" -and -not (Test-Enabled $w $Yes) -and (Invoke-Line $s "G53 G0 X-100") -match "ok") "measured again instead of an answer: T1, moves run"
+    Wait-State $s "Idle" | Out-Null; Stop-Bridge
+
+    Start-Bridge $piece -Again; Click $w $Forget; Start-Sleep -Milliseconds 600; Invoke-Line $s '$H' | Out-Null; Wait-State $s "Idle" 60000 | Out-Null
+    Check ((Get-Tool) -eq "0" -and [double](Get-Tlo) -eq 0 -and (Invoke-Line $s "G53 G0 X-100") -match "ok") "No: empty spindle, moves run"
+    Wait-State $s "Idle" | Out-Null; Stop-Bridge
+    Start-Bridge $piece -Again; Start-Sleep -Milliseconds 600
+    Check (-not (Test-Enabled $w $Yes) -and (Get-LogText) -notmatch "was in the spindle") "not asked again at the next start"
     Stop-Bridge
     }
 } finally {

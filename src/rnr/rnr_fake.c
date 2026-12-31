@@ -37,9 +37,10 @@
                                          board: about 5020 us for 5 ms)
     GRBL2MACH_FAKE_PROBE_Z=<z>           probe triggered at live Z <= <z> steps
     GRBL2MACH_FAKE_PROBE_PIN=<n>         that probe is wired on IN<n> (default: the input the configuration declares)
-    GRBL2MACH_FAKE_WORKPIECE=<x0>,<y0>,<x1>,<y1>,<top>,<r>[,1|2|3[,<low>]]   a block (1: a pocket, 2: a boss, 3: a bore) the main probe,
+    GRBL2MACH_FAKE_WORKPIECE=<x0>,<y0>,<x1>,<y1>,<top>,<r>[,1|2|3[,<low>[,<turn>]]]   a block (1: a pocket, 2: a boss, 3: a bore) the main probe,
                                          a ball of radius <r>, touches from the sides and from above (steps);
-                                         <low>: top of its right half, a step down
+                                         <low>: top of its right half, a step down; <turn>: turned around its
+                                         centre, thousandths of a degree, counterclockwise from above
     GRBL2MACH_FAKE_PROBE_HAND=<file>     the main probe is held by hand as long as this file exists
     GRBL2MACH_FAKE_TOOLSETTER=<n>,<z>    a second probe (toolsetter) on IN<n>, active high, triggered at live Z <= <z>
   The e-stop input is IN1, active high. As the real board, the fake one stops by itself on it only
@@ -94,6 +95,7 @@ typedef struct {
     int32_t tool_z;
     bool has_part, part_inside, part_round;     // workpiece the main probe touches in X, Y and Z
     int32_t part_low;               // top of the right half
+    double part_cos, part_sin;      // how it is turned
     int32_t part[6];                // x0 y0 x1 y1 top ball radius
     const char *hand_file;
     bool hand;                      // the probe is held by hand
@@ -148,12 +150,17 @@ static uint8_t main_probe_pin (fake_t *f)
 
 static bool part_touch (fake_t *f)
 {
-    if(!f->has_part || f->live[2] > (f->live[0] > (f->part[0] + f->part[2]) / 2 ? f->part_low : f->part[4]))
+    if(!f->has_part)
         return false;
 
-    int32_t r = f->part[5], x = f->live[0], y = f->live[1];
+    // Where the ball is, seen from the workpiece before it was turned
+    double cx = (f->part[0] + f->part[2]) / 2.0, cy = (f->part[1] + f->part[3]) / 2.0, dx = f->live[0] - cx, dy = f->live[1] - cy;
+    double x = cx + dx * f->part_cos + dy * f->part_sin, y = cy - dx * f->part_sin + dy * f->part_cos;
+    int32_t r = f->part[5];
+    if(f->live[2] > (x > cx ? f->part_low : f->part[4]))
+        return false;
     if(f->part_round) {
-        double d = hypot(x - (f->part[0] + f->part[2]) / 2.0, y - (f->part[1] + f->part[3]) / 2.0), radius = (f->part[2] - f->part[0]) / 2.0;
+        double d = hypot(dx, dy), radius = (f->part[2] - f->part[0]) / 2.0;
         return f->part_inside ? d >= radius - r : d <= radius + r;
     }
     if(f->part_inside)
@@ -651,10 +658,12 @@ rnr_transport_t *rnr_fake_open (const char *log_path)
     if(pp)
         f->main_pin = (uint8_t)atoi(pp);
     const char *wp = getenv("GRBL2MACH_FAKE_WORKPIECE");
-    long w[8] = {0};
-    int given = wp ? sscanf(wp, "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7]) : 0;
+    long w[9] = {0};
+    int given = wp ? sscanf(wp, "%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld", &w[0], &w[1], &w[2], &w[3], &w[4], &w[5], &w[6], &w[7], &w[8]) : 0;
     if(given >= 6) {
-        f->part_low = (int32_t)(given == 8 ? w[7] : w[4]);
+        f->part_low = (int32_t)(given >= 8 ? w[7] : w[4]);
+        f->part_cos = cos(w[8] * 3.14159265358979 / 180000.0);
+        f->part_sin = sin(w[8] * 3.14159265358979 / 180000.0);
         for(int i = 0; i < 6; i++)
             f->part[i] = (int32_t)w[i];
         f->part_inside = w[6] & 1;

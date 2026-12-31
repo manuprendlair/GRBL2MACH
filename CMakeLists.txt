@@ -92,6 +92,7 @@ add_executable(grbl2mach
     src/mcode_alarm.c
     src/atc_link.c
     src/probe_link.c
+    src/tool_memory.c
     src/slicer.c
     src/mach3.c
     src/irq_lock.c

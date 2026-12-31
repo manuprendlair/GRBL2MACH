@@ -1,0 +1,59 @@
+; P617.macro - GRBL2MACH probing: angle of an edge, from two touches on it
+;
+; This program is free software: you can redistribute it and/or modify it under the
+; terms of the GNU General Public License as published by the Free Software Foundation,
+; either version 3 of the License, or (at your option) any later version. It is distributed
+; WITHOUT ANY WARRANTY; see <https://www.gnu.org/licenses/>.
+;
+; Started by the Probing tab of the GRBL2MACH window (src/probe_link.c), which sets #1750 or #1751
+; to the side of the edge (-1 left/front, 1 right/back), #1766 the distance between the touches,
+; and #1752 (0) #1753 #1754 #1756 #1760 #1761 #1763 #1764 #1765 as for P611.macro.
+; Results: #1774 angle in degrees from the X axis (front, back) or the Y axis (left, right), positive
+; counterclockwise seen from above; #1775 how far the edge is out between the two touches.
+; #1770: 1 done, 11 12 nothing touched in X, Y, 20 something touched on the way.
+; Both touches are on the same side of the ball: its size does not count.
+; Start: probe above the edge, halfway between the touches. Ends there, at the start height.
+
+#1770 = 0
+#<units> = 20
+o100 if [#<_metric> EQ 1]
+  #<units> = 21
+o100 endif
+#<incremental> = #<_incremental>
+G21 G90
+G4 P0
+#<x> = #<_abs_x>
+#<y> = #<_abs_y>
+#<z0> = #<_abs_z>
+; along the edge: 1 for its axis, 0 for the other one
+#<ax> = ABS[#1751]
+#<ay> = ABS[#1750]
+#<half> = [#1766 / 2]
+
+G65 P615 X[#<x> - #<ax> * #<half>] Y[#<y> - #<ay> * #<half>] Z[#<z0>] I[#1750] J[#1751] R0
+o110 if [#1779 EQ 1]
+  #<x1> = #1776
+  #<y1> = #1777
+  G65 P615 X[#<x> + #<ax> * #<half>] Y[#<y> + #<ay> * #<half>] Z[#<z0>] I[#1750] J[#1751] R0
+o110 endif
+#<status> = #1779
+o120 if [#<status> EQ 1]
+  #<dx> = [#1776 - #<x1>]
+  #<dy> = [#1777 - #<y1>]
+  #<out> = [#<ax> * #<dy> - #<ay> * #<dx>]
+  #<angle> = ATAN[#<out>]/[#<ax> * #<dx> + #<ay> * #<dy>]
+  G65 P613 X[#<x>] Y[#<y>] Z[#<z0>]
+  #<status> = #1779
+  #1774 = #<angle>
+  #1775 = ABS[#<out>]
+  G4 P0
+o120 elseif [#<status> EQ 2]
+  #<status> = [10 + #<ay> + 2 * #<ax>]
+o120 endif
+
+G[#<units>]
+o510 if [#<incremental> EQ 1]
+  G91
+o510 endif
+#1770 = #<status>
+M99

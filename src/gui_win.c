@@ -1430,6 +1430,13 @@ static LRESULT CALLBACK window_proc (HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 fill_list();
             atc_page_timer();
             probing_page_timer();
+            if(probing_page_question()) {
+                show_page(Page_Probing);
+                if(IsIconic(h) || !IsWindowVisible(h))
+                    ShowWindow(h, SW_SHOWNOACTIVATE);
+                FLASHWINFO fw = { sizeof(fw), h, FLASHW_ALL | FLASHW_TIMERNOFG, 0, 0 };
+                FlashWindowEx(&fw);
+            }
             return 0;
 
         case WM_APP_LOG:

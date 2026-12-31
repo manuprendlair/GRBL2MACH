@@ -30,4 +30,8 @@
 ; ******** DIMENSIONS ********
 #<_probe_length> = 60
 #<_probe_width> = 20
+
+; ******** EDGE ANGLE ********
+; distance between the two touches
+#<_probe_spread> = 50
 M99

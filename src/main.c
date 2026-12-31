@@ -52,6 +52,7 @@
 #include "rnr/sink_rnr.h"
 #include "irq_lock.h"
 #include "gui.h"
+#include "tool_memory.h"
 
 #include "grbl/grbllib.h"
 
@@ -928,6 +929,8 @@ static int bridge_main(int argc, char *argv[])
         sim.getchar = platform_poll_stdin;
         sim.putchar = sim_serial_out;
     }
+
+    tool_memory_start(get_eeprom_name(), gui_active());
 
     //launch a thread with the original grbl code.
     irq_lock_init(irq_lock_on);

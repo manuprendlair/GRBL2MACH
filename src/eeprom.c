@@ -39,6 +39,11 @@ void set_eeprom_name (char *name)
     strcpy(eeprom_file, name);
 }
 
+const char *get_eeprom_name (void)
+{
+    return eeprom_file;
+}
+
 static FILE *eeprom_create_empty_file (void)
 {
     int i;

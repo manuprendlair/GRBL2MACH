@@ -41,8 +41,11 @@ static uint32_t started_at, tested_at;
 static float tool_z, g92[3];        // offsets in use when the result was measured
 static float start_z;               // machine height the cycle started from
 static bool start_inside;           // in a pocket
+static probe_kind_t kind;           // cycle running, or the last one
 static bool line_refused;           // see follow_down
 static uint32_t refused_at;
+static int pockets;                 // of the tool changer
+static bool numbering;              // tool: M61 sent, the macro is next
 
 static home_machine_ptr home_machine;
 static on_report_handlers_init_ptr on_report_handlers_init;
@@ -83,9 +86,18 @@ static void refused (void)
                                           : "the probe is still down, raise it in Z then click The probe is clear in GRBL2MACH", Message_Warning);
 }
 
-// Called by the parser before it runs a line that moves an axis or a jog, only while the probe is down (see set_down)
-static status_code_t check_move (parser_block_t *block, const float *position)
+// Called by the parser before it runs a line that moves an axis or a jog
+static status_code_t check_move (parser_block_t *block, const float *position, bool jog)
 {
+    if(tool_memory_blocks(jog)) {
+        report_message("which tool is in the spindle? Answer in the GRBL2MACH window (Probing, Tool) first", Message_Warning);
+        line_refused = true;
+        refused_at = hal.get_elapsed_ticks();
+        return Status_TravelExceeded;
+    }
+    if(now.down == Probe_Clear)
+        return Status_OK;
+
     const float *target = block->values.xyz;
     bool straight = (block->modal.motion == MotionMode_Seek || block->modal.motion == MotionMode_Linear) &&
                      block->non_modal_command != NonModal_GoHome_0 && block->non_modal_command != NonModal_GoHome_1;
@@ -111,7 +123,6 @@ static void set_down (probe_down_t down, const char *why)
     if(now.down != down)
         printf("[probe] %s\n", why);
     now.down = down;
-    grbl.on_gcode_motion = down == Probe_Clear ? NULL : check_move;
 }
 
 // Homing raises the probe when Z comes first, alone
@@ -154,6 +165,7 @@ void probe_link_init (void)
 {
     on_report_handlers_init = grbl.on_report_handlers_init;
     grbl.on_report_handlers_init = report_handlers_init;
+    grbl.on_gcode_motion = check_move;
     home_machine = grbl.home_machine;       // (limits_init has run)
     grbl.home_machine = home_with_probe;
     if(grbl.report.status_message) {
@@ -178,6 +190,8 @@ static const char *result_text (int result)
         case Probe_Touching: return "refused, the probe is touching";
         case Probe_SpindleOn: return "refused, the spindle is on";
         case Probe_StillDown: return "refused, the probe is still down";
+        case Probe_ToolUnknown: return "refused, the tool in the spindle is not known";
+        case Probe_NoTool: return "the tool length sensor touched nothing";
     }
 
     return "unknown result";
@@ -188,11 +202,13 @@ static void finish (int result)
     now.running = false;
     now.result = result;
     now.cycles++;
-    if(result < Probe_NotReady)
+    if(result < Probe_NotReady && kind != Cycle_Tool)
         now.tested = result == Probe_Done;      // a good cycle proves that the probe works
-    if(now.tested)
+    if(now.tested && kind != Cycle_Tool)
         tested_at = hal.get_elapsed_ticks();
     if(result == Probe_Done) {
+        // With the number of a tool of the rack, the length is the one of that tool
+        now.zero_z = !hal.driver_cap.atc || (now.tool.measured && now.tool.tool > pockets);
         tool_z = gc_state.modal.tool_length_offset[Z_AXIS];
         for(int i = 0; i < 3; i++)
             g92[i] = gc_state.g92_offset.coord.values[i];
@@ -203,21 +219,29 @@ static void finish (int result)
     for(int i = 0; i < 3; i++)
         if(result == Probe_Done && now.has[i])
             printf(" %c%.3f", 'X' + i, now.at[i]);
-    if(result == Probe_Done && now.size[1] > 0.0f)
+    if(result == Probe_Done && kind == Cycle_Tool)
+        printf(" T%d length %.3f", now.tool.tool, now.tool.length);
+    else if(result == Probe_Done && kind == Cycle_Angle)
+        printf(" angle %.3f, %.3f out", now.size[0], now.size[1]);
+    else if(result == Probe_Done && now.size[1] > 0.0f)
         printf(" size %.3f x %.3f", now.size[0], now.size[1]);
     else if(result == Probe_Done && now.size[0] > 0.0f)
         printf(" length %.3f", now.size[0]);
     printf("\n");
-    if(opened && (result == Probe_Stopped || result == Probe_MacroError))
+    // (the tool is measured at a height of its own, where P602.macro also ends)
+    if(opened && (result == Probe_Stopped || result == Probe_MacroError) &&
+        (kind != Cycle_Tool || (float)sys.position[Z_AXIS] / settings.axis[Z_AXIS].steps_per_mm < start_z - HEIGHT_TOL))
         set_down(start_inside ? Probe_DownAsk : Probe_Down, "the probe is still down: only moves up are allowed");
 }
 
 static void start (const sink_inputs_t *in, bool known)
 {
     const probe_cycle_t c = asked;
-    const bool center = c.kind == Cycle_Center, edge = c.kind == Cycle_Edge;
+    const bool center = c.kind == Cycle_Center, edge = c.kind == Cycle_Edge, tool = c.kind == Cycle_Tool;
     char line[20];
 
+    kind = c.kind;
+    pockets = c.pockets;
     now.result = Probe_NotRun;
     now.error = 0;
     now.has[0] = center || (edge && c.side_x != 0);
@@ -230,12 +254,27 @@ static void start (const sink_inputs_t *in, bool known)
         finish(Probe_NotReady);
     else if(now.down != Probe_Clear)
         finish(Probe_StillDown);
+    else if(now.tool.asked && !tool)
+        finish(Probe_ToolUnknown);
     else if(spindle_is_on())
         finish(Probe_SpindleOn);
     else if(in->main_probe)
         finish(Probe_Touching);
     else if(c.hand_test && !now.tested)
         finish(Probe_NotTested);
+    else if(tool) {
+        // The number first: P602.macro keeps the one it finds
+        gc_state.last_error = Status_OK;
+        stopped = ended = start_inside = false;
+        start_z = c.safe_z;
+        started_at = hal.get_elapsed_ticks();
+        numbering = true;
+        snprintf(line, sizeof(line), "M61Q%d", c.tool);
+        if((now.running = grbl.enqueue_gcode(line)))
+            printf("[probe] cycle started: length of T%d\n", c.tool);
+        else
+            finish(Probe_NotReady);
+    }
     else {
         const float v[] = {
             (float)c.side_x, (float)c.side_y, c.inside ? 1.0f : 0.0f, c.down, c.clearance, c.corner, c.search, c.top ? 1.0f : 0.0f,
@@ -248,7 +287,7 @@ static void start (const sink_inputs_t *in, bool known)
             ngc_param_set((ngc_param_id_t)(PARAM_RESULT + i), 0.0f);
         // An old error of the sender would make the macro fail at its first line
         gc_state.last_error = Status_OK;
-        strcpy(line, center ? "G65 P614" : edge ? "G65 P611" : "G65 P616");
+        strcpy(line, center ? "G65 P614" : edge ? "G65 P611" : c.kind == Cycle_Angle ? "G65 P617" : "G65 P616");
         opened = stopped = ended = false;
         start_inside = c.inside;
         start_z = (float)sys.position[Z_AXIS] / settings.axis[Z_AXIS].steps_per_mm;
@@ -257,6 +296,8 @@ static void start (const sink_inputs_t *in, bool known)
         if(now.running && center)
             printf("[probe] cycle started: centre, %s%s, about %.3f x %.3f, %d passes\n", c.round ? "round" : "rectangle", c.inside ? ", inside" : "",
                     c.size[0], c.size[1], c.passes);
+        else if(now.running && c.kind == Cycle_Angle)
+            printf("[probe] cycle started: angle, side X%d Y%d, touches %.3f apart\n", c.side_x, c.side_y, c.size[0]);
         else if(now.running && !edge)
             printf("[probe] cycle started: length in %c%s, about %.3f\n", c.side_x ? 'X' : 'Y', c.inside ? ", inside" : "", c.size[0]);
         else if(now.running)
@@ -275,6 +316,17 @@ static void follow (void)
         opened = true;
         return;
     }
+    if(numbering) {
+        // Refused as long as M61 has not run
+        if(stopped || state != STATE_IDLE || hal.get_elapsed_ticks() - started_at > START_MS) {
+            numbering = false;
+            finish(stopped ? Probe_Stopped : Probe_NotReady);
+        } else if(now.tool.tool == asked.tool && grbl.enqueue_gcode("G65 P602")) {
+            numbering = false;
+            started_at = hal.get_elapsed_ticks();
+        }
+        return;
+    }
     if(!opened) {
         if(hal.get_elapsed_ticks() - started_at > START_MS)
             finish(Probe_MacroMissing);
@@ -287,7 +339,9 @@ static void follow (void)
     if(now.error) {
         gc_state.last_error = Status_OK;
         finish(Probe_MacroError);
-    } else if(stopped || !ended || v < 1.0f)
+    } else if(kind == Cycle_Tool)
+        finish(stopped ? Probe_Stopped : state & STATE_ALARM ? Probe_NoTool : ended && now.tool.measured ? Probe_Done : Probe_Stopped);
+    else if(stopped || !ended || v < 1.0f)
         finish(Probe_Stopped);
     else {
         for(int i = 0; i < 3; i++)
@@ -307,10 +361,10 @@ static void set_zero (void)
     float unit = gc_state.modal.units_imperial ? 1.0f / 25.4f : 1.0f;
     int n = snprintf(line, sizeof(line), "G10 L2 P0");
 
-    if(now.result != Probe_Done || now.running || !(now.has[0] || now.has[1] || now.has[2]))
+    if(now.result != Probe_Done || now.running || !(now.has[0] || now.has[1] || (now.has[2] && now.zero_z)))
         return;
     for(int i = 0; i < 3; i++)
-        if(now.has[i])
+        if(now.has[i] && (i != Z_AXIS || now.zero_z))
             n += snprintf(line + n, sizeof(line) - (size_t)n, "%c%.5f", 'X' + i, (now.at[i] - g92[i] - (i == Z_AXIS ? tool_z : 0.0f)) * unit);
     gc_state.last_error = Status_OK;
     if(grbl.enqueue_gcode(line)) {
@@ -353,6 +407,8 @@ void probe_link_poll (void)
     bool known = slicer_get_inputs(&in);
     uint32_t ticks = hal.get_elapsed_ticks();
 
+    tool_memory_poll();
+    tool_memory_now(&now.tool);
     hand_test(&in, known);
 
     if(atomic_load(&start_asked)) {

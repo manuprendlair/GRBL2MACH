@@ -51,6 +51,7 @@ void probing_page_theme (void);
 void probing_page_timer (void);
 void probing_page_command (int id, int code);
 bool probing_page_accent (int id);
+bool probing_page_question (void);          // true once: the user must be asked something, the page is ready to show
 bool probing_page_draw (const DRAWITEMSTRUCT *di);  // false: an ordinary button
 
 #endif

@@ -14,6 +14,8 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool PostMessageA(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
@@ -31,7 +33,9 @@ function Get-Window([uint32]$NotPid = 0) {
     }
     throw "No GRBL2MACH window"
 }
-function Click($w, [int]$id) { [W]::PostMessageA([W]::GetDlgItem($w.H, $id), 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 400 }
+# The user may minimize the window meanwhile: its buttons then have no size and miss the clicks
+function Restore-Window($w) { if ([W]::IsIconic($w.H)) { [W]::ShowWindow($w.H, 4) | Out-Null; Start-Sleep -Milliseconds 300 } }
+function Click($w, [int]$id) { Restore-Window $w; [W]::PostMessageA([W]::GetDlgItem($w.H, $id), 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null; Start-Sleep -Milliseconds 400 }
 function Answer-Ok {   # OK in the question box
     for ($i = 0; $i -lt 50; $i++) {
         $d = [W]::FindWindowA("#32770", "GRBL2MACH")
@@ -41,6 +45,7 @@ function Answer-Ok {   # OK in the question box
     return $false
 }
 function Save-Shot($w, [string]$name) {
+    Restore-Window $w
     $r = New-Object W+R; [W]::GetWindowRect($w.H, [ref]$r) | Out-Null
     $bmp = New-Object Drawing.Bitmap ($r.r - $r.l), ($r.b - $r.t); $g = [Drawing.Graphics]::FromImage($bmp); $dc = $g.GetHdc()
     [W]::PrintWindow($w.H, $dc, 2) | Out-Null; $g.ReleaseHdc($dc); $bmp.Save((Join-Path $OutDir "$name.png")); $g.Dispose(); $bmp.Dispose()
